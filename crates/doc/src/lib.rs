@@ -7,6 +7,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod appearance;
+pub mod arrow;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
@@ -103,7 +104,7 @@ pub use appearance::{
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
-pub use corners::{LiveCorners, edit_corner_anchors, rebase_relative_radii};
+pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
