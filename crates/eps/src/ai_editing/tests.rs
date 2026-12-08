@@ -5073,6 +5073,39 @@ fn an_unstroked_run_with_a_stroke_style_loses_nothing() {
     }
 }
 
+/// Overprint Stroke on type comes back from the editing data alone, run by run: on for a stroked
+/// run that overprints, off for a stroked run that knocks out. A run without a stroke draws no
+/// stroke to overprint, so its flag is not written and nothing is reported as left out.
+#[test]
+fn type_keeps_stroke_overprint_in_the_ai_editing_copy() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let stroked = CharStyle { stroke: solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), stroke_width: 2.0, ..style(24.0, Color::BLACK) };
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "", stroked.clone());
+    text.runs = vec![
+        TextRun::new("A", CharStyle { overprint_stroke: true, ..stroked.clone() }),
+        TextRun::new("B", stroked),
+        TextRun::new("C", CharStyle { overprint_stroke: true, ..style(24.0, Color::BLACK) }),
+    ];
+    let node = text_node(&mut doc, text);
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let mut nodes = vec![];
+    paths(&read_back(&doc).layers, &mut nodes);
+    let flags: Vec<(char, bool, bool)> = nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        })
+        .flat_map(|t| t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.has_stroke(), r.style.overprint_stroke))))
+        .collect();
+    assert_eq!(flags, [('A', true, true), ('B', true, false), ('C', false, false)]);
+}
+
 /// The text document has no Korean Line Break Anywhere: a paragraph with it on and Hangul in it
 /// is reported as left out, and comes back off; with it off, or with no Hangul, nothing is
 /// reported.
@@ -5450,6 +5483,56 @@ fn insert_aki_comes_back() {
         t.runs[0].style.underline = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+}
+
+/// Superscript and Subscript come back on each run at the document's proportions, with Small Caps
+/// at the document's size: a run writes its position as key 13 (1 Superscript, 2 Subscript, 0
+/// Normal) and the text settings hold Document Setup's proportions, so nothing is reported. A
+/// position at other proportions than the document's is reported.
+#[test]
+fn superscript_and_subscript_come_back_at_the_documents_proportions() {
+    use vectorcraft_doc::{CharPosition, CharStyle, ScriptMetrics, TextObject, TextRun};
+    let mut doc = Document::new(200.0, 100.0);
+    let up = ScriptMetrics { size: 50.0, position: 25.0 };
+    let down = ScriptMetrics { size: 40.0, position: 12.5 };
+    doc.setup.superscript = up;
+    doc.setup.subscript = down;
+    doc.setup.small_caps_size = 80.0;
+    let layer = doc.layers[0].id;
+    let plain = style(14.0, Color::BLACK);
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "", plain.clone());
+    t.runs = vec![
+        TextRun::new("x", plain.clone()),
+        TextRun::new("2", CharStyle { position: CharPosition::Superscript(up), ..plain.clone() }),
+        TextRun::new("H", plain.clone()),
+        TextRun::new("2", CharStyle { position: CharPosition::Subscript(down), ..plain.clone() }),
+        TextRun::new("small", CharStyle { small_caps: Some(80.0), ..plain.clone() }),
+    ];
+    let n = text_node(&mut doc, t);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!((back.setup.superscript, back.setup.subscript, back.setup.small_caps_size), (up, down, 80.0));
+    let NodeKind::Text(read) = &back.layers[0].children().unwrap()[0].kind else { panic!("not type") };
+    let runs: Vec<(String, CharPosition, Option<f64>)> = read.runs.iter().map(|r| (r.text.clone(), r.style.position, r.style.small_caps)).collect();
+    assert_eq!(
+        runs,
+        [
+            ("x".to_string(), CharPosition::Normal, None),
+            ("2".to_string(), CharPosition::Superscript(up), None),
+            ("H".to_string(), CharPosition::Normal, None),
+            ("2".to_string(), CharPosition::Subscript(down), None),
+            ("small".to_string(), CharPosition::Normal, Some(80.0)),
+        ]
+    );
+    // A superscript at other proportions than the document's comes back at the document's, and is reported.
+    let mut other = doc.clone();
+    let id = other.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = other.node_mut(id).map(|n| &mut n.kind) {
+        t.runs[1].style.position = CharPosition::Superscript(ScriptMetrics { size: 70.0, position: 30.0 });
+    }
+    assert_eq!(export_ai_editing(&other, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
 /// The text document of program `text` (LF line ends), decoded, with its UTF-16 strings' zero
