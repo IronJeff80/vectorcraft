@@ -4,7 +4,7 @@
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::edit;
 
 use super::menucmds::whole_or;
@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Text",
             [],
             None,
-            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
+            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected), paras?: [{…}…] (the attributes of the paragraphs the inserted text is in, one each, as a saved document's text object has them; default: the paragraph the range starts in and the ones the insertion starts keep its attributes), ruby?: [{start, end, text, position?, align?, sizePercent?, overhang?}…] (the object's ruby after the edit; default: the ruby it has moves with the text)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
             has_doc,
             edit_range
         ),
@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -282,12 +282,29 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
     let t = text_ref(s, id)?;
     let len = edit::runs_len(&t.runs);
     let (a, b) = range_of(p, len, C)?;
+    let plain = t.plain_text();
+    let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
     let styled: Option<Vec<TextRun>> = match crate::cmd::given(p, "runs") {
         None => None,
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?),
     };
     let insert = text_param(p, "insert", C)?.unwrap_or("").to_string();
     let clear = clear_param(s, p, id, C)?;
+    let paras: Option<Vec<ParaStyle>> = match p.get("paras") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `paras`: {e}")))?),
+    };
+    let ruby: Option<Vec<RubySpan>> = match p.get("ruby") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `ruby`: {e}")))?),
+    };
+    if let Some(given) = paras.as_ref().map(Vec::len) {
+        let breaks = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+        let paragraphs = 1 + styled.as_ref().map_or_else(|| breaks(&insert), |r| r.iter().map(|r| breaks(&r.text)).sum());
+        if given != paragraphs {
+            return Err(bad(C, format!("`paras` must have one entry for each paragraph the inserted text is in ({paragraphs}), not {given}")));
+        }
+    }
     let caret = s.edit("Typing", |d, _| {
         for other in &clear {
             let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
@@ -299,18 +316,22 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
-        // merge keeps the first paragraph's.
-        let inserted: String = match &styled {
-            Some(r) => r.iter().map(|r| r.text.as_str()).collect(),
-            None => insert.clone(),
-        };
-        t.splice_paras(a, b, &inserted);
-        let caret = match &styled {
-            Some(r) => edit::replace_range_styled(&mut t.runs, a, b, r),
-            None => edit::replace_range(&mut t.runs, a, b, &insert),
-        };
-        // Ruby over the edited text moves with it (its ranges are plain-text bytes).
-        t.ruby_after_replace(a, b, inserted.len());
+        // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
+        // are plain-text bytes).
+        let caret = edit::replace_text(t, a, b, &insert, styled.as_deref());
+        if let Some(paras) = paras {
+            let first = t.paragraphs_in(a, a).start;
+            let mut styles = t.paragraph_styles();
+            for (own, mut given) in styles.iter_mut().skip(first).zip(paras) {
+                given.keep_spacing_in_range();
+                *own = given;
+            }
+            t.set_paragraph_styles(styles);
+        }
+        if let Some(ruby) = ruby {
+            t.ruby = ruby;
+            t.normalize_ruby();
+        }
         refresh_bounds(t);
         Ok(caret)
     })?;
@@ -1829,11 +1850,11 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be a point: [x, y]"))?),
     };
-    let start = match at {
-        Some(at) if on_path => craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let kind = if on_path { TextKind::OnPath { path: path.clone(), start, end: None } } else { TextKind::Area { frame: path.clone() } };
+    let flip = switch_or(p, "flip", false, C)?;
+    if flip && !on_path {
+        return Err(bad(C, "`flip` is for type along a path: it needs `mode` onPath"));
+    }
+    let kind = if on_path { TextKind::OnPath { path: path.clone(), start: 0.0, end: None } } else { TextKind::Area { frame: path.clone() } };
     let mut t = TextObject {
         vertical: switch_or(p, "vertical", false, C)?,
         kind,
@@ -1861,6 +1882,13 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         cached_baselines: Vec::new(),
         cached_ink: None,
     };
+    // The type starts at the point of the path nearest `at` as the path runs, flipped or not.
+    if flip {
+        t.flip_on_path();
+    }
+    if let (Some(at), TextKind::OnPath { path, start, .. }) = (at, &mut t.kind) {
+        *start = craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0);
+    }
     super::create::new_type_alignment(s, p, C, &mut t)?;
     if !on_path {
         super::create::new_area_fit(s, p, C, &mut t)?;
