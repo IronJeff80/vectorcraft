@@ -4338,12 +4338,13 @@ fn style_bar() -> Shown {
     bar
 }
 
-/// The Style chip after the "Style:" link: the control named Graphic Styles that is not its popover.
+/// The Style chip after the "Style:" link: the button named Graphic Styles, not its popover or the panel and the style
+/// browser inside it, which carry the same name.
 fn style_chip(bar: &Shown) -> Target {
     let tree = bar.tree();
     tree.keys()
         .into_iter()
-        .filter(|key| tree.name_of(*key) == Some("Graphic Styles") && tree.role_of(*key) != Some(Role::DIALOG))
+        .filter(|key| tree.name_of(*key) == Some("Graphic Styles") && tree.role_of(*key) == Some(Role::BUTTON))
         .find_map(|key| bar.fixture.target(key))
         .expect("the Style chip is shown")
 }
@@ -4447,6 +4448,27 @@ fn both_style_controls_announce_the_same_open_state() {
     assert_state(&bar, true);
     bar.key(egui::Key::Escape).advance(1.0).settle();
     assert_state(&bar, false);
+}
+
+/// AccessKit Collapse on either Style control closes the popover, whichever control opened it.
+#[test]
+fn collapse_on_either_style_control_closes_the_popover() {
+    use craft::ui::testing::focus::AccessActionKind;
+    let mut bar = style_bar();
+    for (opens, collapses) in [("link", "chip"), ("chip", "link"), ("link", "link"), ("chip", "chip")] {
+        let control = |bar: &Shown, name: &str| if name == "link" { caption(bar, "Style:").expect("the Style: link") } else { style_chip(bar) };
+        let opener = control(&bar, opens);
+        bar.click_on(&opener).settle();
+        assert_eq!(style_popovers(&bar).len(), 1, "a click on the {opens} opens the popover");
+        let target = control(&bar, collapses);
+        assert!(
+            bar.tree().declares_key(target.node, craft::ui::testing::access::Declared::Collapse),
+            "the {collapses} offers Collapse while the popover is open"
+        );
+        bar.fixture.access(AccessActionKind::Collapse, &target);
+        bar.advance(1.0).settle();
+        assert!(style_popovers(&bar).is_empty(), "Collapse on the {collapses} closes the popover the {opens} opened");
+    }
 }
 
 /// The Graphic Styles popover is as tall as its styles and footer: a taller window leaves its height alone. A style
@@ -4706,4 +4728,62 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
     for (side, end) in [("left", left), ("right", right)] {
         assert!(middle < 0.5 * end, "the custom center thickness {middle} is at least half the {side} end thickness {end}");
     }
+}
+
+/// User Interface › Regular-width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
+/// are narrower with the preference off (the default) than on, and turning it off again narrows them back. Large Tabs
+/// keep their widths either way. Without the condensed face, the preference has no visible effect.
+/// Source Sans 3 Semibold stands in for the condensed face.
+#[test]
+fn regular_width_tab_titles_widens_the_document_tabs() {
+    use craft::ui::fonts::{EmbeddedFace, Family, I18nScripts, SEMIBOLD, UiFonts};
+    const TAB: EmbeddedFace = EmbeddedFace {
+        family: "Source Sans 3",
+        style: "Semibold",
+        scripts: &["Latn"],
+        bytes: include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
+        index: 0,
+        role: Some("tab"),
+    };
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Poster draft one"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Second sheet"})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
+    let fonts = |faces: &[EmbeddedFace]| {
+        let semibold = Family::named(SEMIBOLD).weight(600);
+        UiFonts::new(&I18nScripts).craft_faces(vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+    };
+    fonts(&[TAB]).install(bar.fixture.ctx());
+    let read = |bar: &mut Shown| -> Vec<f32> {
+        bar.settle();
+        bar.fixture.by_role(Role::TAB).iter().map(|tab| tab.rect.width()).collect()
+    };
+    let widths = |bar: &mut Shown, key: &str, on: bool| {
+        bar.app().run("prefs.set", json!({"key": key, "value": on})).unwrap();
+        read(bar)
+    };
+    let default = read(&mut bar);
+    let condensed = widths(&mut bar, "regularWidthTabTitles", false);
+    let regular = widths(&mut bar, "regularWidthTabTitles", true);
+    let back = widths(&mut bar, "regularWidthTabTitles", false);
+    assert_eq!(condensed.len(), 2, "both document tabs are shown: {condensed:?}");
+    assert_eq!(default.len(), condensed.len(), "the same number of tabs are shown by default: {default:?}");
+    for at in 0..2 {
+        assert!((default[at] - condensed[at]).abs() < 0.01, "tab {at} has its condensed width by default: {default:?} vs {condensed:?}");
+        assert!(condensed[at] < regular[at], "tab {at} widens for a regular-width title: {condensed:?} vs {regular:?}");
+        assert!((back[at] - condensed[at]).abs() < 0.01, "turning the preference off narrows tab {at} back: {back:?} vs {condensed:?}");
+    }
+    let large = widths(&mut bar, "largeTabs", true);
+    let large_regular = widths(&mut bar, "regularWidthTabTitles", true);
+    assert_eq!(large.len(), 2, "both large tabs are shown: {large:?}");
+    for at in 0..2 {
+        assert!((large[at] - large_regular[at]).abs() < 0.01, "large tab {at} keeps its width: {large:?} vs {large_regular:?}");
+    }
+
+    fonts(&[]).install(bar.fixture.ctx());
+    let without_face = widths(&mut bar, "largeTabs", false);
+    let fallback = widths(&mut bar, "regularWidthTabTitles", false);
+    assert_eq!(fallback, without_face, "both settings use the label face when the condensed face is absent");
+    assert_eq!(fallback, regular, "the fallback widths match the regular-width titles");
 }
