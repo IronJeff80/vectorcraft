@@ -146,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Path"],
             None,
             "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 4} → {ids} (new objects above the originals)",
-            has_selection,
+            can_offset_path,
             offset_path
         ),
         cmd!(
@@ -353,15 +353,19 @@ pub(crate) fn leaves(n: &Node, out: &mut Vec<Node>) {
 
 /// Calls `f` with each leaf shape of [`leaves`], in its order.
 fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
+    any_leaf(n, &mut |leaf| {
+        f(leaf);
+        false
+    });
+}
+
+/// Visits the same leaves as [`each_leaf`], stopping when a visitor finds a match.
+fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
-        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => f(n),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children {
-                each_leaf(c, f);
-            }
-        }
-        _ => {}
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => visit(n),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| any_leaf(c, visit)),
+        _ => false,
     }
 }
 
@@ -1115,10 +1119,9 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     }
     let shape_mode =
         matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
-    // An operand its clipping masks hide altogether is an empty shape for the operations whose
-    // result it changes (Intersect gives nothing, Minus Front loses its back object, Minus Back its
-    // front one, Crop its cropping shape); the others leave it out, which gives the same art.
-    let keeps_hidden = matches!(op, PathfinderOp::Intersect | PathfinderOp::MinusFront | PathfinderOp::MinusBack | PathfinderOp::Crop);
+    // Keep empty operands where their position changes the result. Intersect gives nothing,
+    // Minus Front loses its back object, Minus Back its front one, and Crop its cropping shape.
+    let keeps_empty_operands = matches!(op, PathfinderOp::Intersect | PathfinderOp::MinusFront | PathfinderOp::MinusBack | PathfinderOp::Crop);
     let label = pf_label(op);
     let options = pf_options(s, p, &format!("object.pathfinder.{}", pf_id(op)))?;
     // Preserve thin pieces through clipping and group unions so they can join before Unite's final refit.
@@ -1140,15 +1143,23 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         let mut shapes: Vec<po::Shape> = vec![];
         let mut names = vec![];
         let mut unite_sources = Vec::new();
-        // `hidden`: the masks hide the operand altogether, and its empty path stands for it.
-        let mut push =
-            |mut path: PathData, mut rule: FillRule, source: &Node, name: Option<String>, clip: Option<&Clip>, hidden: bool| -> Result<()> {
-                if path.is_empty() && !(hidden && keeps_hidden) {
+        let mut empty_line_groups = vec![];
+        // A clipped object or the empty union of a group can still stand for an operand.
+        let mut push = |mut path: PathData,
+                        mut rule: FillRule,
+                        source: &Node,
+                        name: Option<String>,
+                        clip: Option<&Clip>,
+                        keep_empty: bool,
+                        empty_line_group: bool|
+         -> Result<()> {
+                if path.is_empty() && !(keep_empty && keeps_empty_operands) {
                     return Ok(());
                 }
                 if op == PathfinderOp::Unite {
                     // Unite has already clipped these operands and gets its style from a contributing source.
                     shapes.push(po::Shape::new(path, rule, 0));
+                    empty_line_groups.push(empty_line_group);
                     return Ok(());
                 }
                 let mut st = style_of(source);
@@ -1166,7 +1177,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 }
                 if let Some(clip) = clip {
                     (path, rule) = clipped(path, rule, clip, op == PathfinderOp::Divide, operand_precision)?;
-                    if path.is_empty() && !keeps_hidden {
+                    if path.is_empty() && !keeps_empty_operands {
                         return Ok(());
                     }
                 }
@@ -1179,6 +1190,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 };
                 shapes.push(po::Shape::new(path, rule, key as u64));
                 names.push(name);
+                empty_line_groups.push(empty_line_group);
                 Ok(())
             };
         // Whether a clip group was among the selection, for the error when its mask hides it all.
@@ -1216,7 +1228,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 let Some((top, ..)) = parts.last() else {
                     // The masks hide the whole group.
                     if let Some((top, _)) = lv.last() {
-                        push(PathData::default(), FillRule::NonZero, top, n.name.clone(), None, true)?;
+                        push(PathData::default(), FillRule::NonZero, top, n.name.clone(), None, true, false)?;
                     }
                     continue;
                 };
@@ -1224,21 +1236,24 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                     no_area = no_area || parts.iter().any(|(_, p, r)| has_open_subpath_without_area(p, *r));
                     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, p, r)| (p, *r)).collect();
                     let united = unite_in_runs(&refs, operand_precision).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
-                    if united.is_empty() {
+                    let keep_empty = united.is_empty();
+                    if keep_empty {
                         unite_sources.truncate(first_source);
                     }
+                    let empty_line_group =
+                        keep_empty && parts.iter().all(|(_, p, r)| closed_area(p, *r) <= 0.0 && has_open_subpath_without_area(p, *r));
                     let name = n.name.clone().or_else(|| parts.iter().find_map(|(l, ..)| l.name.clone()));
-                    push(united, FillRule::NonZero, top, name, None, false)?;
+                    push(united, FillRule::NonZero, top, name, None, keep_empty, empty_line_group)?;
                 } else {
                     for (l, p, r) in parts {
-                        push(p, r, l, None, None, false)?;
+                        push(p, r, l, None, None, false, false)?;
                     }
                 }
             } else {
                 for (l, clip) in lv {
                     if let Some((p, r)) = node_path(l) {
                         no_area = no_area || (shape_mode && has_open_subpath_without_area(&p, r));
-                        push(p, r, l, n.name.clone().or_else(|| l.name.clone()), clip.as_deref(), clip.is_some())?;
+                        push(p, r, l, n.name.clone().or_else(|| l.name.clone()), clip.as_deref(), clip.is_some(), false)?;
                     }
                 }
             }
@@ -1281,12 +1296,13 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 }
             }
             // The lines left the result empty when the other shapes give a result without them, or
-            // when nothing else is selected. A closed shape without area stays among the others.
+            // when nothing else is selected. Groups emptied by precision stay among the others.
             let lines_emptied = no_area && {
                 let kept: Vec<po::Shape> = shapes
                     .iter()
-                    .filter(|s| closed_area(&s.path, s.rule) > 0.0 || !has_open_subpath_without_area(&s.path, s.rule))
-                    .cloned()
+                    .zip(&empty_line_groups)
+                    .filter(|(s, group)| !**group && (closed_area(&s.path, s.rule) > 0.0 || !has_open_subpath_without_area(&s.path, s.rule)))
+                    .map(|(s, _)| s.clone())
                     .collect();
                 kept.is_empty() || po::pathfinder_with(op, &kept, options.precision).iter().any(|r| !r.path.is_empty())
             };
@@ -1440,6 +1456,17 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Offset Path ----------
 
+fn offset_leaf(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+}
+
+fn can_offset_path(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let roots = selected_roots(s).map_err(|err| err.to_string())?;
+    let doc = &s.doc().map_err(|err| err.to_string())?.doc;
+    if roots.into_iter().filter_map(|id| doc.node(id)).any(|n| any_leaf(n, &mut offset_leaf)) { Ok(()) } else { Err("select paths".into()) }
+}
+
 fn join_param(p: &Value, key: &str, cmd: &str) -> Result<po::Join> {
     match text_param(p, key, cmd)?.map(str::to_ascii_lowercase).as_deref() {
         None | Some("miter") => Ok(po::Join::Miter),
@@ -1466,7 +1493,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(n) = d.node(*id) else { continue };
             let mut styles = vec![];
             each_leaf(n, &mut |l| {
-                if !matches!(l.kind, NodeKind::Text(_))
+                if offset_leaf(l)
                     && let Some((path, rule)) = node_path(l)
                 {
                     styles.push(Style::of(l));
