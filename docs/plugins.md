@@ -394,11 +394,26 @@ the panel, with the app's own controls:
 | `button` | a button: a `click` event | `id`, `label`, `enabled`? (default true) |
 | `file` | a button that opens a file dialog: a `file` event | `id`, `label`, `extensions`? (lower-case, without the dot; default: any file), `enabled`? |
 | `string` | a text field | `id`, `label`?, `value`?, `multiline`? |
-| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change) | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`? |
+| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change), or a native slider beside it with `widget: "slider"` | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`?, `widget`? |
 | `bool` | a checkbox | `id`, `label`, `value`? |
 | `choice` | a dropdown | `id`, `label`?, `options` (strings), `value`? |
 | `row` | its `items` side by side | `items` |
 | `group` | its `items` under a heading that folds | `label`, `items`, `open`? (default true) |
+
+Numeric panel sliders were added at API level 6. A panel that requires them declares `"api": 6`, so older hosts
+refuse it rather than silently showing a number field alone. They use the shared native slider and number field,
+with the same name and unit. Typing keeps up to 12 decimal places independently of the slider's step; integers stay
+whole. A held slider does not run the plug-in's action: its committed value sends one `change` event through the
+existing panel transaction path. A change of the document, the selection or the active artboard discards a held
+value. Number-only rows keep their previous behavior.
+
+An explicitly requested slider needs finite `min` and `max` with a finite positive span, an `id` of 1–64 printable
+UTF-8 bytes and, if supplied, a text `label` of at most 256 printable characters (empty uses the id). An integer
+slider's bounds stay within −2^53 to 2^53 and must contain at least two whole numbers; its step is rounded to at
+least one. A supplied `step` must be finite and positive, and the span divided by it must be finite. The host validates the slider descriptions among the same
+500 items and 6 nesting levels it takes, folded groups included, before accepting the answer's commands or state.
+Malformed slider output fails the event and leaves the previous valid view in place. This adds no permissions or
+command authority. The host-drawn layout follows [1425sd's design proposal in #8278](https://github.com/storytold/vectorcraft/pull/8278).
 
 A control without a `label` is named by its `id`. A field takes the `value` the answer gives it, else keeps the one it
 had. The `id` that a `click`, `change` or `file` event names is 1 to 64 bytes of UTF-8: a control with a longer one is
@@ -1650,9 +1665,18 @@ error names the kind. An importer that lists no kinds is read as before, and the
   sizes the images give, and the length of `pixelsBase64`, before it decodes any pixels.
 - `transform` is six finite numbers `[a, b, c, d, e, f]` within ±4,000,000 that don't flatten the object; left out,
   the identity. Type or an image that then reaches more than 4,000,000 pt from the origin is refused.
-- `layers` (kind `layer`): 1–256 top-level layers, bottom first. Each has a `name`, `visible` (default `true`),
-  `locked` (default `false`) and `objects`, the indexes of its objects in `objects` in increasing order. Every object
-  is in exactly one layer, and a layer may hold none. Without `layers`, every object goes in one layer.
+- `layers` (kind `layer`): one or more top-level layers, bottom first, with at most 256 layers total including
+  sublayers. Each layer has a `name`, `visible` (default `true`) and `locked` (default `false`). A layer may use
+  either `objects`, the indexes of its objects in increasing order, or `children`, an ordered array mixing object
+  indexes and complete layer objects. Each array is in paint order, bottom first. With `children`, indexes may
+  appear in any order, for example `{"name":"Outer","children":[2,{"name":"Inside","objects":[0]},1]}`.
+  The two fields are mutually exclusive even when null. Null `children` is invalid; omitted fields, null
+  `objects` or an empty array denote an empty layer. Every object index must be a nonnegative integer below
+  the length of the top-level `objects` array, and every object must occur exactly once across the entire
+  layer forest. The same name, flag and unknown-field checks apply to sublayers. Layers may nest at most
+  32 levels, and the assembled native tree, including compound-path members, must also fit the native
+  32-level limit. Excess depth refuses the entire output. Without `layers`, every object goes in one layer.
+  Without explicit artboards, the imported objects determine the bounds, including art in hidden layers.
 - `artboards` (kind `artboard`): 1–100 artboards, each with a `name` used once and a `rect`, `[x, y, width, height]`
   with a width and height above 0. Each computed endpoint must differ from its origin and remain within
   ±4,000,000. They replace the one artboard around the art.
@@ -1660,8 +1684,9 @@ error names the kind. An importer that lists no kinds is read as before, and the
   only spaces, without control characters or characters that change the direction of text.
 - An output whose `objects` is empty opens as a blank document when it has `layers` or `artboards`.
 - To place (`_context.mode` `"place"`), the objects of the visible layers are placed in one group with their type and
-  images, the objects of hidden layers are left out, and `artboards` are left out. Without layers, all objects are
-  placed. Transformed art past the destination document's coordinate limit on either axis (±4,000,000 pt on a standard
+  images. Visible sublayers become groups at their original positions in paint order. A hidden layer and
+  all its descendants are excluded, even when a descendant is marked visible. Native placement locking
+  behavior applies to these groups. Artboards are left out. Without layers, all objects are placed. Transformed art past the destination document's coordinate limit on either axis (±4,000,000 pt on a standard
   canvas, ±1,000,000,000 pt on an infinite canvas) is rejected before the edit, including template placement.
 - Imported paths require `path` geometry and cannot include an `id`, at every plug-in API level.
 
@@ -1820,8 +1845,8 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 - Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
   paints itself, importers
-  that make area type, type on a path, nested layers or linked images (an importer at `api` 4 makes point type,
-  embedded images, top-level layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
+  that make area type, type on a path or linked images (an importer at `api` 4 makes point type,
+  embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
   importer files that stay linked to their file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).
