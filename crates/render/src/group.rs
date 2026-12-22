@@ -65,19 +65,7 @@ impl Renderer {
     /// no layer open around it, else it is drawn isolated), from transparency when it is (so
     /// non-isolated groups inside can copy their backdrop).
     pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, mut c: Composite, draw: &mut Content) {
-        // An outer no-op boundary must continue omitting the mark through nested blends.
-        // Other boundaries keep the inner blend's reference for artwork inside that group.
-        let editor_reference = if f.blending_editor_marks && f.editor_reference == 0 {
-            f.editor_reference
-        } else {
-            match c.blend {
-                Blend::Normal => f.editor_reference,
-                Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
-                Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
-                _ => 255,
-            }
-        };
-        let frame = Frame { editor_reference, blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
+        let frame = f.blended(c.blend);
         if f.editor_probe.is_some() && c.editor_marks {
             c.blend = Blend::Normal;
         }
@@ -296,6 +284,20 @@ impl Renderer {
         Node::children_blend(children, &mut |c| self.blends_of(c))
     }
 
+    /// Drop the answers of [`Self::blends_of`] unused for a few frames, however few they are: each
+    /// keeps its container alive. Called once a frame, never for each new answer: a frame can ask
+    /// about thousands of new containers (the copies of a Repeater that moved), and walking the
+    /// kept answers for each of them takes time that grows with the square of their number.
+    pub(crate) fn sweep_blends(&mut self) {
+        #[cfg(test)]
+        {
+            self.blends_swept += self.blends.len();
+        }
+        let g = self.stamp;
+        self.blends.retain(|_, e| g - e.2 <= 3);
+    }
+
+    /// [`Node::blends_through`] of `a`, kept for a container ([`Self::sweep_blends`]).
     fn blends_of(&mut self, a: &Arc<Node>) -> bool {
         if !a.is_container() {
             return a.blends_through();
@@ -308,10 +310,6 @@ impl Renderer {
             return e.1;
         }
         let v = a.blends_through_with(&mut |c| self.blends_of(c));
-        if self.blends.len() > 1024 {
-            let g = self.stamp;
-            self.blends.retain(|_, e| g - e.2 <= 3);
-        }
         self.blends.insert(key, (a.clone(), v, self.stamp));
         v
     }
@@ -408,7 +406,7 @@ impl Renderer {
             _ if as_shape => (Some(shape.clone()), 1.0),
             _ if opacity <= 0.0 => (None, 0.0),
             None => (Some(shape.clone()), opacity),
-            Some(m) => (self.mask_values(&sub, m, r.w, r.h).map(|v| Arc::new(apply_mask(Pixmap::clone(&shape), &v))), opacity),
+            Some(m) => (self.object_mask_values(&sub, m, r.w, r.h).map(|v| Arc::new(apply_mask(Pixmap::clone(&shape), &v))), opacity),
         };
         let layer = |ctx: &mut RenderContext, mode: BlendMode, opacity: f32, pm: Arc<Pixmap>, at: (f64, f64)| {
             ctx.set_transform(Affine::IDENTITY);

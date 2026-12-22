@@ -562,6 +562,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "select.anchors",
     "select.anchorsMany",
     "select.byNote",
+    "select.clearSizeReference",
     "select.color",
     "select.font",
     "select.globalEdit",
@@ -570,6 +571,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "select.inverse",
     "select.key",
     "select.magicWand",
+    "select.markSizeReference",
     "select.nextAbove",
     "select.nextBelow",
     "select.none",
@@ -691,6 +693,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "symbol.unused",
     "symbol.update",
     "text.areaOptions",
+    "text.compareFonts",
     "text.convertListToText",
     "text.create",
     "text.createInPath",
@@ -702,6 +705,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "text.glyphAlternates",
     "text.glyphCategories",
     "text.insertInline",
+    "text.keepFont",
     "text.missingFonts",
     "text.replaceFont",
     "text.reshapeArea",
@@ -790,7 +794,7 @@ pub(super) const ALLOWED: &[&str] = &[
 /// preferences, the active tool, a tool's options, a drag's state or the font names the whole app
 /// knows, list the fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
 /// report where it is on disk, edit text once per match with no limit on the matches in one call,
-/// or hand an image to a Concept to Vector provider and its results.
+/// render plate previews, or hand an image to a Concept to Vector provider and its results.
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
@@ -799,6 +803,7 @@ pub(super) const DENIED: &[&str] = &[
     "addon.type.fontSheet",
     "addon.type.numbers",
     "color.contrast",
+    "color.samplePlate",
     "conceptVector.cancel",
     "conceptVector.generate",
     "conceptVector.insert",
@@ -830,4 +835,6 @@ pub(super) const DENIED: &[&str] = &[
     "threeD.bevels.edit",
     "threeD.bevels.list",
     "type.compositeFonts.set",
+    "type.mojikumiSets.list",
+    "type.mojikumiSets.set",
 ];
