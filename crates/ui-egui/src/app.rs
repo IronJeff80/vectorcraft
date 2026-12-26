@@ -132,7 +132,7 @@ impl VectorcraftApp {
             clipboard,
             services,
             host,
-            canvas: CanvasCache {
+            canvas: Box::new(CanvasCache {
                 contour_fallback: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
@@ -255,7 +255,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
-            },
+            }),
             display_profile: Default::default(),
             perf: Perf::default(),
             spans: Default::default(),
@@ -382,6 +382,7 @@ impl VectorcraftApp {
             pending_plugin_install: None,
             pending_profile_open: None,
             queued_profile_opens: Default::default(),
+            import_opens: Default::default(),
             pen_end: Default::default(),
             ticked_pass: None,
             #[cfg(not(target_arch = "wasm32"))]
