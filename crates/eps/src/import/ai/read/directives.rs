@@ -204,10 +204,7 @@ impl<'a> Reader<'a> {
             _ => {}
         }
         if line.starts_with("AI5_BeginLayer") {
-            self.multi_mask_layer_starts()?;
-            self.open(Kind::Layer(Box::default()), false)?;
-            self.multi_mask_go_on();
-            return Ok(());
+            return self.begin_layer();
         }
         if line.starts_with("AI5_BeginRaster") {
             // An `XG` outside a raster object names no image in it.
@@ -292,6 +289,7 @@ impl<'a> Reader<'a> {
             // The data is read again in the mode given.
             self.done |= self.mode_assumed && self.color_model != model;
             self.set_color_model(model);
+            self.cmyk_header = model == Some(true);
         }
         Ok(())
     }
