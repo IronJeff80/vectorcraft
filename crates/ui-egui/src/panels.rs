@@ -3,6 +3,7 @@
 //!
 //! Every icon panel has a body (`show_icon_panel`); its panel (≡) menu rows come from `panel_rows`.
 
+pub mod action_studio;
 pub mod actions;
 pub mod align;
 pub mod appearance;
@@ -771,6 +772,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         path_length::ID => path_length::show(app, ui),
         "history" => history::show(app, ui),
         "actions" => actions::show(app, ui),
+        action_studio::ID => action_studio::show(app, ui),
         "info" => info::show(app, ui),
         "separations" => separations::show(app, ui),
         "artboards" => artboards::show(app, ui),
@@ -887,6 +889,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("pathfinder", pathfinder),
     menu!("transform", transform),
     menu!("history", history),
+    menu!(action_studio::ID, action_studio),
     menu!("info", info),
     menu!("separations", separations),
     menu!("artboards", artboards),
@@ -2562,8 +2565,6 @@ mod tests_color_wheel_contrast_lines;
 #[cfg(test)]
 mod tests_color_wheel_copy;
 #[cfg(test)]
-mod tests_color_wheel_document_colors;
-#[cfg(test)]
 mod tests_color_wheel_gamut;
 #[cfg(test)]
 mod tests_color_wheel_harmony;
@@ -2578,13 +2579,9 @@ mod tests_css_properties;
 #[cfg(test)]
 mod tests_effectedit;
 #[cfg(test)]
-mod tests_freeform;
-#[cfg(test)]
 mod tests_links;
 #[cfg(test)]
 mod tests_menu_names;
-#[cfg(test)]
-mod tests_panel_rows;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]

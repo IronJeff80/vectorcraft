@@ -85,7 +85,11 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine-base", Class::Layer(2)),
     ("engine-art", Class::Layer(3)),
     ("graph", Class::Layer(4)),
+    ("script", Class::Layer(4)),
     ("import", Class::Layer(4)),
+    ("addons", Class::Layer(4)),
+    ("flatten", Class::Layer(4)),
+    ("text-import", Class::Layer(4)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -102,7 +106,12 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["render", "eps-read", "eps"],
     // SVG import sizes its element limit from the installed memory the renderer reads (#10165).
     &["render", "svg"],
+    // Flat exports write CMYK images in the colors the renderer shows.
+    &["render", "metafile"],
+    &["render", "cad"],
     &["metafile", "eps-read"],
+    // The pictures in a Word document are read as image files are.
+    &["import", "text-import"],
     // Non-native art in Illustrator editing data is a PDF, drawn by the PDF importer.
     &["pdf", "eps-read", "eps"],
     &["plugins", "effects"],
@@ -112,6 +121,15 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
     // opaque area.
     &["trace", "effects"],
+    // Remove Background and color masks read an image's pixels, Random Fill finds the series of a graph, and
+    // Trim at Crossings plans its cut with the tool's geometry.
+    &["import", "addons"],
+    &["graph", "addons"],
+    &["tools", "addons"],
+    // Placed art is moved with the tools' transforms, and an image whose plates are renamed gets a
+    // new preview.
+    &["tools", "flatten"],
+    &["import", "flatten"],
     // Dialogs that reach the app through a trait, which the egui front end implements.
     &["ui-dialogs", "ui-egui"],
     // The crate of the interface tests that need only its public items.
