@@ -423,6 +423,8 @@ pub(crate) struct Settled {
     /// The Global Edit members the edit reached besides the selection.
     spread: Propagation,
     snapped: bool,
+    /// Type kept wrap shapes that no longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
+    pub(crate) wrap_warning: Option<&'static str>,
     /// The inline graphics' cache for the settled document.
     pub inline: Option<cmd::inline::Resolved>,
 }
@@ -458,7 +460,7 @@ pub(crate) fn settle(
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
-    let (inline, snapped) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    let (inline, snapped, wrap_warning) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
     // A later edit that commits a changed copy of this document is not checked for these Repeaters.
@@ -477,7 +479,7 @@ pub(crate) fn settle(
     {
         return Err(out_of_range());
     }
-    Ok(Settled { spread, snapped, inline })
+    Ok(Settled { spread, snapped, wrap_warning, inline })
 }
 
 fn out_of_range() -> EngineError {
@@ -491,7 +493,7 @@ fn refresh_after_edit(
     selection: &mut Selection,
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
-) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+) -> Result<(Option<cmd::inline::Resolved>, bool, Option<&'static str>)> {
     cmd::refresh_positional_masks(before, Arc::make_mut(doc));
     // The variants of an edited symbol take its options before their instances go on the pixel grid,
     // and its art as snapped before anything measures them.
@@ -556,7 +558,7 @@ fn refresh_after_edit(
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     }
-    Ok((resolved, snapped))
+    Ok((resolved, snapped, wrap.warning()))
 }
 
 impl Session {
@@ -721,6 +723,38 @@ impl Session {
                 MeshEffect::None,
                 f,
                 EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
+            )
+        })
+        .map(|(value, _, _)| value)
+    }
+
+    /// [`Self::edit_with_placed_backdrops`] for an edit that may change nothing: `f` also returns
+    /// whether it changed the document. Without a change the selection, the revision and the undo and
+    /// redo steps stay as they were.
+    pub(crate) fn edit_with_placed_backdrops_if_changed<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<(T, bool)>,
+    ) -> Result<T> {
+        let changed = std::cell::Cell::new(true);
+        let validate = |stage: EditValidation<'_>| {
+            if let EditValidation::BeforeCommit { commit, .. } = stage {
+                *commit = changed.get();
+            }
+            Ok(())
+        };
+        self.revealing(|s| {
+            s.edit_unwatched(
+                label,
+                None,
+                None,
+                MeshEffect::None,
+                |d, sel, placed| {
+                    let (value, change) = f(d, sel, placed)?;
+                    changed.set(change);
+                    Ok(value)
+                },
+                EditChecks { unselected: |_: &T| None, validate, keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -931,6 +965,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
         let mut snapped = false;
+        let mut wrap_warning = None;
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
@@ -968,6 +1003,7 @@ impl Session {
             })?;
             if commit {
                 st.inline_resolved = settled.inline;
+                wrap_warning = settled.wrap_warning;
             }
             Ok(v)
         });
@@ -1044,6 +1080,9 @@ impl Session {
                 Err(e)
             }
         };
+        if let Some(warning) = wrap_warning {
+            self.note_settled_warning(warning);
+        }
         if !previewing {
             self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         }
@@ -1318,9 +1357,9 @@ impl Session {
         })
     }
 
-    /// Keep `warning`, from a preview that settling an interaction applied, for whatever collects
-    /// such warnings now ([`Session::collect_settled_warnings`]). Nothing keeps it when nothing
-    /// collects, so it is never reported with a later, unrelated command.
+    /// Keep `warning`, from an applied edit or from a preview that settling an interaction applied, for
+    /// whatever collects such warnings now ([`Session::collect_settled_warnings`]). Nothing keeps it
+    /// when nothing collects, so it is never reported with a later, unrelated command.
     pub(crate) fn note_settled_warning(&mut self, warning: &str) {
         if let Some(kept) = &mut self.settled_warnings
             && !kept.iter().any(|w| w == warning)
@@ -1329,9 +1368,9 @@ impl Session {
         }
     }
 
-    /// Run `f`, and → its result with the warnings of the previews that settling an interaction
-    /// applied while it ran ([`Session::note_settled_warning`]). Warnings an outer `f` collects are
-    /// kept for it.
+    /// Run `f`, and → its result with the warnings of the edits and of the previews that settling an
+    /// interaction applied while it ran ([`Session::note_settled_warning`]). Warnings an outer `f`
+    /// collects are kept for it.
     pub(crate) fn collect_settled_warnings<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, Vec<String>) {
         let outer = self.settled_warnings.replace(Vec::new());
         let r = f(self);
@@ -1522,12 +1561,28 @@ impl Session {
         now: &vectorcraft_tools::PaintDefaults,
         was: &vectorcraft_tools::PaintDefaults,
     ) {
-        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } = now;
-        start.patterns.take(patterns, &was.patterns, *fill != was.fill, *stroke != was.stroke, *appearance != was.appearance);
-        if *fill != was.fill {
+        let vectorcraft_tools::PaintDefaults {
+            fill,
+            stroke,
+            places,
+            stroke_width,
+            appearance,
+            opacity,
+            blend,
+            style,
+            style_doc,
+            inherited,
+            patterns,
+        } = now;
+        // The same paint chosen with another place is a choice of that paint too.
+        let filled = *fill != was.fill || places.fill != was.places.fill;
+        let stroked = *stroke != was.stroke || places.stroke != was.places.stroke;
+        start.patterns.take(patterns, &was.patterns, filled, stroked, *appearance != was.appearance);
+        start.places.take(places, &was.places, filled, stroked);
+        if filled {
             start.fill.clone_from(fill);
         }
-        if *stroke != was.stroke {
+        if stroked {
             start.stroke.clone_from(stroke);
         }
         if *stroke_width != was.stroke_width {
@@ -3050,12 +3105,17 @@ fn take_changed_paints(
     left: &vectorcraft_tools::PaintDefaults,
     now: &vectorcraft_tools::PaintDefaults,
 ) {
-    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } = now;
-    target.patterns.take(patterns, &left.patterns, left.fill != *fill, left.stroke != *stroke, left.appearance != *appearance);
-    if left.fill != *fill {
+    let vectorcraft_tools::PaintDefaults { fill, stroke, places, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
+        now;
+    // The same paint chosen with another place is a choice of that paint too.
+    let filled = left.fill != *fill || left.places.fill != places.fill;
+    let stroked = left.stroke != *stroke || left.places.stroke != places.stroke;
+    target.patterns.take(patterns, &left.patterns, filled, stroked, left.appearance != *appearance);
+    target.places.take(places, &left.places, filled, stroked);
+    if filled {
         target.fill.clone_from(fill);
     }
-    if left.stroke != *stroke {
+    if stroked {
         target.stroke.clone_from(stroke);
     }
     if left.stroke_width != *stroke_width {
@@ -3456,6 +3516,34 @@ mod tests {
     use serde_json::json;
 
     use super::Session;
+
+    /// A paint chosen again as a swatch, with only its place changed, is taken whole: its place does not go to
+    /// the other paint that the target has.
+    #[test]
+    fn a_paint_chosen_with_another_place_is_taken_with_the_place() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_tools::{PaintDefaults, SwatchPlace};
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: craft_geom::Affine::IDENTITY };
+        for what in ["an interaction's start", "changed paints"] {
+            for fill in [true, false] {
+                let mut start = PaintDefaults::for_mode(vectorcraft_doc::ColorMode::Rgb);
+                let mut was = start.clone();
+                start.choose_placed(fill, pattern("Bars"), None);
+                was.choose_placed(fill, pattern("Dots"), None);
+                let mut now = was.clone();
+                now.choose_placed(fill, pattern("Dots"), Some(SwatchPlace::Pattern));
+                let other = start.shown(!fill);
+                if what == "changed paints" {
+                    super::take_changed_paints(&mut start, &was, &now);
+                } else {
+                    Session::take_paint_changes(&mut start, &now, &was);
+                }
+                assert_eq!(start.shown(fill), pattern("Dots"), "{what}, fill {fill}");
+                assert_eq!(start.swatch_place(fill), Some(SwatchPlace::Pattern), "{what}, fill {fill}");
+                assert_eq!(start.shown(!fill), other, "{what}, fill {fill}: the other paint stays");
+            }
+        }
+    }
 
     /// The output batch joins the group that drew its art as soon as it is inserted, before the save is journaled.
     /// Cancel drops those entries, so replay leaves the drawing and the files already written by the live session.

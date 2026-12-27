@@ -5,12 +5,13 @@ use std::sync::Arc;
 use kurbo::{Affine, Point, Rect};
 use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, PatternDef, Unit};
 use vectorcraft_testkit::raster::{diff, render_artboard};
 
 use super::*;
-use crate::import::tests_native::{cut_art, drawn_as_operators};
+use crate::import::tests_native::{WarpOn, cut_art, drawn_as_operators, warped_rect_look, warped_style};
 
 /// [`super::read`] as an EPS reads it.
 fn read(data: &[u8]) -> Result<Structure, String> {
@@ -878,14 +879,19 @@ fn a_named_color_without_cmyk_values_or_in_lab_is_kept_in_a_cmyk_document() {
     assert_eq!(fill(&a[1]).color(), Some(Color::lab(40.0, 60.0, 40.0)));
 }
 
+/// A single-paint style that gives type the named color `ink`.
+fn type_ink_style(ink: &str) -> String {
+    format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Inked) /Name ,\n/SimpleStyle :\n0 O\n{ink} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n\
+         0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
+    )
+}
+
 /// An art style of one paint in an ink defined in RGB, which type takes its color from, has the
 /// ink's CMYK values in a CMYK document.
 #[test]
 fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
-    let styles = format!(
-        "%AI9_BeginArtStyles\n/KnownStyle :\n(Inked) /Name ,\n/SimpleStyle :\n0 O\n{RGB_INK} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n\
-         0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
-    );
+    let styles = type_ink_style(RGB_INK);
     for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
         let r = read_ok(&format!("{model}{styles}{}", layer("")));
         let taken = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY));
@@ -897,7 +903,7 @@ fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
 const RGB_FORM: &str = "0.733333 0 0.078431 /DeviceRGB (Ink Red)";
 
 /// A gradient mesh of one patch in the color space `space`, each corner at `tints`.
-fn mesh_in(space: &str, tints: &str) -> String {
+pub(super) fn mesh_in(space: &str, tints: &str) -> String {
     let corner =
         |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[{tints} 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
     format!(
@@ -958,6 +964,143 @@ fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
     let art_ = brush_art("Dot art", 4.0).replace("0 g\n", &format!("{RGB_INK} 0 1 Xx\n"));
     let r = read_image_in(RGB_FORM, "", &format!("{art_}{}{CMYK_MODEL}", plugin_object(SCATTER, "Spray", SPRAY)), "");
     assert_eq!(image_ink(&r), Some(INK_CMYK), "a brush's art");
+}
+
+#[test]
+fn a_mesh_spot_ink_keeps_its_link_when_a_local_swatch_has_the_same_name() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Berry)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Spot]", "0.5");
+    let doc = read_ok(&format!("{palette}{}", layer(&mesh))).doc;
+    let local = doc.swatch("Berry").unwrap();
+    assert!(!local.global && !local.spot, "{local:?}");
+    assert_eq!(local.paint.color(), Some(Color::cmyk(0.0, 0.0, 0.0, 0.5)));
+    let nodes = art(&doc);
+    let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+    assert_eq!(mesh.points.len(), 4);
+    for point in &mesh.points {
+        let ink = doc.swatch(point.swatch.as_deref().unwrap()).unwrap();
+        assert!(ink.global && ink.spot, "{ink:?}");
+        assert_eq!(ink.paint.color(), Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+        assert_eq!(point.tint, 0.5);
+    }
+}
+
+/// A type color of the name that a mesh spot ink and a local swatch share doesn't keep the ink from a
+/// swatch of its own. A process type color keeps its link and leaves that swatch the mesh's color, and a
+/// spot one defines it.
+#[test]
+fn a_mesh_spot_ink_keeps_its_link_when_a_type_color_and_a_local_swatch_have_the_same_name() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Berry)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Spot]", "0.5");
+    let spot = type_ink_style("0 1 0.5 0 1 0 0.5 (Berry)");
+    let process = spot.replace(" Xx\n", " Xk\n");
+    assert_ne!(spot, process);
+    let cases = [("process", process, Color::cmyk(0.0, 1.0, 0.0, 0.0), "Berry"), ("spot", spot, Color::rgb(1.0, 0.0, 0.5), "Berry 2")];
+    for (what, style, want, of_type) in cases {
+        let r = read_ok(&format!("{palette}{style}{}", layer(&mesh)));
+        let Some(Paint::Solid { swatch, .. }) = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)) else {
+            panic!("{what}: the type's color")
+        };
+        // GUARDS: process type followed the mesh's ink to its spot swatch.
+        assert_eq!(swatch.as_deref(), Some(of_type), "{what}");
+        assert!(!r.warnings.iter().any(|w| w.contains("lose their spot inks")), "{what}: {:?}", r.warnings);
+        let local = r.doc.swatch("Berry").unwrap();
+        assert!(!local.global && !local.spot, "{what}: {local:?}");
+        let nodes = art(&r.doc);
+        let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+        assert_eq!(mesh.points.len(), 4);
+        for point in &mesh.points {
+            // GUARDS: the points were linked to the local swatch, or to none of the ink's.
+            assert_eq!(point.swatch.as_deref(), Some("Berry 2"), "{what}");
+        }
+        let ink = r.doc.swatch("Berry 2").unwrap();
+        assert!(ink.global && ink.spot, "{what}: {ink:?}");
+        assert_eq!(ink.paint.color(), Some(want), "{what}");
+    }
+}
+
+/// A symbol library gives the swatch that a mesh corner and a type color share the type color's
+/// definition, as a document does. A process type color leaves a mesh's spot ink its swatch.
+#[test]
+fn a_symbol_librarys_type_color_defines_the_swatch_it_shares_with_a_mesh() {
+    let spot_type = type_ink_style(RGB_INK);
+    let process_type = spot_type.replace(" Xx\n", " Xk\n");
+    let mut visible = Document::new(1.0, 1.0);
+    visible.color_mode = ColorMode::Rgb;
+    let swatch = |styles: &str, kind: &str| {
+        let mesh = mesh_in(&format!("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /{kind}]"), "0.5");
+        // A symbol's mesh is placed about the canvas's center, which the template box gives.
+        let data = stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{}", symbols(&symbol("Net", &mesh, 5))));
+        let read = super::symbols(data.as_bytes(), &visible, &mut Names::default(), |_| None).expect("the library's symbol");
+        let swatch = read.swatches.into_iter().find(|s| s.name == "Ink Red").expect("the shared swatch");
+        (swatch.paint.color(), swatch.spot)
+    };
+    // GUARDS: the swatch had the mesh corner's CMYK color.
+    assert_eq!(swatch(&spot_type, "Process"), (Some(INK_RGB), true));
+    assert_eq!(swatch(&process_type, "Process"), (Some(INK_RGB), false));
+    // GUARDS: the mesh's spot ink became the type's process color.
+    assert_eq!(swatch(&process_type, "Spot"), (Some(Color::cmyk(0.5, 0.25, 0.0, 0.0)), true));
+}
+
+/// A gradient stop that names the same color as a mesh corner leaves the mesh's process swatch in place.
+#[test]
+fn a_gradient_stop_naming_a_mesh_process_color_leaves_its_swatch_process() {
+    let defs = "%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n<00FF>\n0\n\
+                0.5 0.25 0 0 1 1 6 50 0 %_BS\n\
+                %_0.5 0.25 0 0 (Harbor) 0 0 5 1 6 50 0 Bs\n\
+                %_0 0 0 0 1 0 0 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Harbor) /Process]", "0.5");
+    let doc = read_ok(&format!("{defs}{}", layer(&mesh))).doc;
+    let swatch = doc.swatch("Harbor").unwrap();
+    assert!(swatch.global && !swatch.spot, "{swatch:?}");
+    let nodes = art(&doc);
+    let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+    assert_eq!(mesh.points.len(), 4);
+    for point in &mesh.points {
+        assert_eq!(point.swatch.as_deref(), Some("Harbor"), "{point:?}");
+    }
+}
+
+/// In an RGB document, a path's RGB color defines the swatch of the same name as an earlier CMYK mesh corner.
+#[test]
+fn an_rgb_path_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Harbor) /Process]", "0.5");
+    let path = format!("0.25 0.5 0.75 (Harbor) 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let data = stream(&layer(&(mesh + &path))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let doc = read(data.as_bytes()).unwrap().doc;
+    assert_eq!(doc.color_mode, ColorMode::Rgb);
+    let nodes = art(&doc);
+    assert_eq!(nodes.len(), 2);
+    assert!(matches!(nodes[0].kind, NodeKind::Mesh(_)));
+    let rgb = Some(Color::rgb(0.25, 0.5, 0.75));
+    assert_eq!(fill(&nodes[1]).color(), rgb);
+    assert_eq!(doc.swatch("Harbor").unwrap().paint.color(), rgb);
+}
+
+/// A type color defines the swatch of the name it shares with a mesh corner's color.
+#[test]
+fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    let styles = type_ink_style(RGB_INK);
+    let data = stream(&format!("{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let r = read(data.as_bytes()).unwrap();
+    assert_eq!(r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)).and_then(|p| p.color()), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
+}
+
+/// A type color defines the swatch of a name that a mesh corner and a gradient stop have too.
+#[test]
+fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_mesh_and_a_gradient_stop() {
+    let defs = "%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n<00FF>\n0\n\
+                0.5 0.25 0 0 1 1 6 50 0 %_BS\n\
+                %_0.5 0.25 0 0 (Ink Red) 0 0 5 1 6 50 0 Bs\n\
+                %_0 0 0 0 1 0 0 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    let styles = type_ink_style(RGB_INK);
+    let data = stream(&format!("{defs}{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let r = read(data.as_bytes()).unwrap();
+    assert_eq!(r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)).and_then(|p| p.color()), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
 }
 
 /// Images and gradient meshes in an ink given in RGB take its CMYK color in a CMYK document,
@@ -1260,15 +1403,18 @@ fn shortened_inks_returns_none_for_our_header_over_the_custom_color_limit() {
         header.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
     }
     let data = format!("{header}%%EndComments\n");
-    let inks = super::shortened_inks(data.as_bytes(), NameEncoding::default()).unwrap();
-    assert_eq!(inks.len(), 1);
-    assert_eq!(inks.get(&full[..127]), Some(&full));
+    for name_limit in [NameLimit::POSTSCRIPT, NameLimit::PDF] {
+        let inks = super::shortened_inks(data.as_bytes(), NameEncoding::default(), name_limit).unwrap();
+        assert_eq!(inks.len(), 1);
+        assert_eq!(inks.get(&full[..127]), Some(&full));
+    }
 
     header.push_str(&format!("%%+ 1 0 0 0 (Ink {limit})\n%%EndComments\n"));
-    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default()).is_none());
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
 
     let other = header.replacen(creator, "Another Program", 1);
-    assert_eq!(super::shortened_inks(other.as_bytes(), NameEncoding::default()), Some(std::collections::HashMap::new()));
+    let inks = super::shortened_inks(other.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT);
+    assert_eq!(inks, Some(std::collections::HashMap::new()));
 }
 
 #[test]
@@ -1277,7 +1423,10 @@ fn shortened_inks_returns_none_for_our_header_with_an_unreadable_custom_color_na
     let unreadable = "v".repeat(5000);
     let full = "v".repeat(128);
     let header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({unreadable})\n%%+ 0 1 0 0 ({full})\n%%EndComments\n");
-    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default()).is_none());
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
+    // The file ends in the name, after a full line.
+    let cut = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({}", "v".repeat(227));
+    assert_eq!(super::shortened_inks(cut.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT), None);
 }
 
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
@@ -4402,6 +4551,62 @@ fn the_header_gives_the_author_and_custom_colors() {
     let plain = read_ok(&square).doc;
     assert_eq!(plain.metadata.author, "");
     assert!(plain.swatches.iter().all(|s| !s.name.starts_with("Ink")));
+}
+
+/// A string that a full header line doesn't end goes on in the `%%+` lines after it, wherever its
+/// line ends.
+#[test]
+fn header_strings_go_on_in_continuation_lines() {
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    for shift in 0..12 {
+        let long = |start: &str| format!("{start}{}{}end", "x".repeat(shift), " Zo\u{eb} (R&D) \\".repeat(40));
+        let (author, first, second, third) = (long("Author"), long("First"), long("Second"), long("Third"));
+        let string = |s: &str| crate::ps::bytes(s.as_bytes());
+        let mut header = String::new();
+        for (key, value) in [
+            ("%%For: ", format!("{} ()", string(&author))),
+            ("%%CMYKCustomColor: ", format!("0 1 0 0 {}", string(&first))),
+            ("%%+ ", format!("0 0 1 0 {}", string(&second))),
+            ("%%RGBCustomColor: ", format!("1 0.5 0 {}", string(&third))),
+            ("%%+ ", "0 0.5 1 (Short)".to_string()),
+        ] {
+            crate::ps::push_comment(&mut header, key, &value);
+        }
+        let r = read(stream_with_header(&header, &square).as_bytes()).unwrap();
+        assert_eq!(r.doc.metadata.author, author, "{shift}");
+        for (name, color) in [
+            (first.as_str(), Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+            (second.as_str(), Color::cmyk(0.0, 0.0, 1.0, 0.0)),
+            (third.as_str(), Color::rgb(1.0, 0.5, 0.0)),
+            ("Short", Color::rgb(0.0, 0.5, 1.0)),
+        ] {
+            assert_eq!(r.doc.swatch(name).map(|s| (s.paint.color(), s.spot)), Some((Some(color), true)), "{shift}: {name}");
+        }
+    }
+}
+
+/// A header string that no line ends is left out, without the comments after it.
+#[test]
+fn header_strings_without_an_end_are_left_out() {
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let open = format!("%%CMYKCustomColor: 0 1 0 0 (Open{}\n", "n".repeat(223));
+    assert_eq!(open.len(), 256, "a full line");
+    let more = format!("%%+ {}\n", "n".repeat(251)).repeat(100);
+    for header in [open.clone(), format!("{open}{more}"), format!("{open}%%+ ends early\n")] {
+        let r = read(stream_with_header(&format!("{header}%%RGBCustomColor: 1 0.5 0 (Ink C)\n%%+ 0 0.5 1 (Ink D)\n"), &square).as_bytes()).unwrap();
+        let read: Vec<&str> = r.doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(read, ["Ink C", "Ink D"], "{} bytes", header.len());
+    }
+    // Another comment ends the colors: the line after it is not one of them.
+    let header = format!("{open}%%Title: (Art)\n%%+ 0 0 1 0 (Of the title)\n");
+    let r = read(stream_with_header(&header, &square).as_bytes()).unwrap();
+    assert_eq!(r.doc.swatch("Of the title"), None);
+    // The next color of a full line, whether the line's string ends or not.
+    let closed = format!("%%CMYKCustomColor: 0 1 0 0 ({})\n", "n".repeat(226));
+    for line in [closed, open] {
+        let r = read(stream_with_header(&format!("{line}%%+ 0 0 1 0 (Next)\n"), &square).as_bytes()).unwrap();
+        assert_eq!(r.doc.swatch("Next").map(|s| s.paint.color()), Some(Some(Color::cmyk(0.0, 0.0, 1.0, 0.0))), "{line}");
+    }
 }
 
 /// A long name of a custom color in the header is shortened as a paint's is, so that the two share
@@ -9693,10 +9898,11 @@ fn legacy_linked_area_type_used_as_a_mask_keeps_its_state() {
     assert_eq!(frames.iter().map(|n| (n.name.as_deref(), wrap_of(n))).collect::<Vec<_>>(), [(None, wrap), (Some("Story"), wrap)]);
 }
 
-/// Linked type set in modes 4 to 6, or in a painted frame, keeps its paint and doesn't clip, with a warning: the group it
-/// would clip as isn't painted.
+/// Linked type set in modes 4 to 6, or in a painted frame, clips as unpainted linked type does and keeps its paint: the group
+/// of its frames has the mark of a clipping path that its members paint. So it does as the only part of a compound path.
+/// Unpainted linked type clips without the mark.
 #[test]
-fn painted_legacy_linked_area_type_used_as_a_mask_is_left_unclipped() {
+fn painted_legacy_linked_area_type_used_as_a_mask_clips_and_keeps_its_paint() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
     let paint = "0 0 0 1 k\n1 0 0 XA\n1 w\n";
     let (black, red) = (Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(Color::rgb(1.0, 0.0, 0.0)));
@@ -9706,18 +9912,57 @@ fn painted_legacy_linked_area_type_used_as_a_mask_is_left_unclipped() {
         (linked_type("5"), (None, red), 0),
         (linked_type("6"), (black, red), 0),
         (painted_frame, (None, None), 2),
+        (linked_type("7"), (None, None), 0),
     ];
-    for (text, kept, frames_painted) in cases {
-        let r = legacy_read(&format!("q\n{paint}{text}{square}Q\n"));
+    for ((text, kept, frames_painted), compound) in cases.iter().flat_map(|case| [(case, false), (case, true)]) {
+        let story = if compound { format!("*u\n{text}*U\n") } else { text.clone() };
+        let r = legacy_read(&format!("q\n{paint}{story}{square}Q\n"));
         let a = art(&r.doc);
-        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{text}: {:?}", a[0].kind) };
-        let [second, first, over] = children.as_slice() else { panic!("{text}: {children:?}") };
-        assert!(matches!(over.kind, NodeKind::Path { clipping: false, .. }), "{text}");
-        assert_eq!(r.doc.text_threads, [[first.id, second.id]], "{text}");
-        assert_eq!(run_paint(first), kept, "{text}");
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(linked_clip_frames(clip).len(), 2, "{story}");
+        let marked = kept.0.is_some() || kept.1.is_some() || *frames_painted > 0;
+        assert_eq!(clip.extras().clip_pieces, marked, "{story}");
+        let [second, first] = clip.children().unwrap().as_slice() else { panic!("{story}: {clip:?}") };
+        assert!(matches!(clipped, [over] if matches!(over.kind, NodeKind::Path { clipping: false, .. })), "{story}: {clipped:?}");
+        assert_eq!(r.doc.text_threads, [[first.id, second.id]], "{story}");
+        assert_eq!(run_paint(first), *kept, "{story}");
         let painted = [first, second].into_iter().filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())).count();
-        assert_eq!(painted, frames_painted, "{text}");
-        assert_eq!(r.warnings, [MASK_NOT_CLIPPED], "{text}");
+        assert_eq!(painted, *frames_painted, "{story}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{story}");
+    }
+}
+
+/// The transparency of wraparound text goes to each frame of the painted linked type in it, with a warning: the frames blend
+/// separately, so it changes how they look where they overlap.
+#[test]
+fn painted_legacy_linked_area_type_used_as_a_mask_takes_the_transparency_of_its_wraparound_text() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let r = legacy_read(&format!("q\n*w\n0 0 0 1 k\n{}*W\n0 0.5 0 0 0 Xy\n{square}Q\n", linked_type("4")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((linked_clip_frames(clip).len(), clip.extras().clip_pieces, clipped.len()), (2, true, 1), "{clip:?}");
+    assert_eq!(clip.children().unwrap().iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.5; 2]);
+    let warned = |text: &str| r.warnings.iter().any(|w| w.contains(text));
+    assert_eq!((warned(MASK_NOT_CLIPPED), warned("group transparency")), (false, true), "{:?}", r.warnings);
+}
+
+#[test]
+fn painted_linked_type_in_a_compound_wraparound_mask_takes_opacity_as_a_group() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    for (mode, own, knockout, expected, warnings) in
+        [("4", "", 0, Knockout::Off, 0), ("4", "", 1, Knockout::On, 0), ("6", "", 0, Knockout::Off, 1), ("4", "0 1 0 0 0 Xy\n", 1, Knockout::Off, 0)]
+    {
+        let r = legacy_read(&format!("q\n*w\n0 0 0 1 k\n1 0 0 XA\n1 w\n*u\n{}*U\n{own}*W\n0 0.5 0 {knockout} 0 Xy\n{square}Q\n", linked_type(mode)));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!((linked_clip_frames(clip).len(), clip.extras().clip_pieces, clipped.len()), (2, true, 1), "{clip:?}");
+        assert_eq!(clip.opacity, 0.5);
+        assert_eq!(clip.children().unwrap().iter().map(|n| n.opacity).collect::<Vec<_>>(), [1.0; 2]);
+        assert_eq!(r.warnings.len(), warnings, "mode {mode}, knockout {knockout}: {:?}", r.warnings);
+        assert_eq!(clip.knockout, expected, "mode {mode}, own state {own:?}, stand-in knockout {knockout}");
+        if warnings == 1 {
+            assert!(r.warnings[0].contains("group transparency"), "{:?}", r.warnings);
+        }
     }
 }
 
@@ -9742,16 +9987,18 @@ fn legacy_linked_area_type_used_as_a_mask_past_the_depth_limit_is_left_unclipped
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
     // The layer, the groups, the clipping group, the group of frames and a frame.
     let most = vectorcraft_doc::MAX_DEPTH - 4;
-    for (groups, clips) in [(most, true), (most + 1, false)] {
-        let r = legacy_read(&format!("{}q\n{}{square}Q\n{}", "u\n".repeat(groups), linked_type("7"), "U\n".repeat(groups)));
+    // Alone in a compound path it is as deep.
+    let (linked, compound) = (linked_type("7"), format!("*u\n{}*U\n", linked_type("7")));
+    for (mask, groups, clips) in [(&linked, most, true), (&linked, most + 1, false), (&compound, most, true), (&compound, most + 1, false)] {
+        let r = legacy_read(&format!("{}q\n{mask}{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)));
         let mut node = art(&r.doc)[0].clone();
         for _ in 0..groups {
             let only = node.children().unwrap()[0].clone();
             node = only;
         }
         let NodeKind::Group { children, clip } = &node.kind else { panic!("{:?}", node.kind) };
-        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
-        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups");
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups around {mask}");
+        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups around {mask}");
     }
     // It fits in the art of text that was never updated, and not once a clipping path before that adds a level: the path
     // clips. The name of the type, its XML id and its id in Asset Export go to its last frame, as they do after other
@@ -9799,9 +10046,453 @@ fn legacy_linked_area_type_used_as_a_mask_clips_inside_many_clipping_paths() {
     assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
 }
 
-/// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: the type of wraparound text,
-/// and area type with linked areas that are in a compound path, some of which are past the reader's limits, or in an
-/// opacity mask's art, through whose frames the story isn't laid out.
+/// Area type in the rendering mode `mode`, in the frame (0, 0) to (100, 80).
+fn wrapped_area(mode: &str) -> String {
+    format!("1 To\n1 0 0 1 0 0 0 Tp\n{}n\nTP\n{mode} Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Around) Tx\nTO\n", rect_path(0.0, 0.0, 100.0, 80.0))
+}
+
+fn wraparound_opacity_mask(clip: bool, disabled: bool) -> String {
+    let art = on_hidden_lines(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 60.0, 60.0)));
+    format!(
+        "%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_(Art) ,\n%_{} /Bool (Clipping) ,\n%_{} /Bool (Disabled) ,\n%_; (AI9_Mask) ,\n%_;\n",
+        u8::from(clip),
+        u8::from(disabled),
+    )
+}
+
+/// Type in wraparound text (§15.4.2) used as a mask (§5.7) clips what is around the wraparound text, the objects it flows
+/// around among them, and still flows around them.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_clips_what_is_around_it() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (before, after) = (format!("{}f\n", rect_path(0.0, 0.0, 5.0, 5.0)), format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0)));
+    let wrapped = format!("*w\n{before}{}{after}*W\n", wrapped_area("7"));
+    let mut r = legacy_read(&format!("q\n{wrapped}{square}Q\n"));
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    vectorcraft_doc::text::resolve_wrap(None, &mut r.doc);
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    let NodeKind::Text(t) = &clip.kind else { panic!("{:?}", clip.kind) };
+    assert!(wrap_of(clip).is_none() && t.wrap.len() == 2, "{:?}", t.wrap);
+    assert_eq!(clipped.len(), 2, "{clipped:?}");
+    let NodeKind::Group { children: objects, clip: false } = &clipped[0].kind else { panic!("{:?}", clipped[0].kind) };
+    let none = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+    assert_eq!(objects.iter().map(|n| wrap_of(n)).collect::<Vec<_>>(), [none; 2]);
+    assert!(wrap_of(&clipped[1]).is_none() && matches!(clipped[1].kind, NodeKind::Path { clipping: false, .. }));
+    // Directly in a layer, the layer clips.
+    let doc = legacy_read(&format!("{wrapped}{square}")).doc;
+    let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    assert!(matches!(children[0].kind, NodeKind::Text(_)) && children.len() == 3, "{children:?}");
+}
+
+/// The type of wraparound text that is a mask clips what is around it where it is in a group, in wraparound text in
+/// another one, alone, in linked areas or beside a clipping path, and whatever kind of type it is.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_clips_from_its_groups() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let area = wrapped_area("7");
+    // What is in the wraparound text, and how many objects are in the group left of it.
+    let cases = [
+        (area.clone(), 0),
+        (format!("{}{object}", point_type("7 Tr", "Hi")), 1),
+        (format!("u\n{area}U\n{object}"), 1),
+        (format!("u\nu\n{area}U\nU\n{object}"), 1),
+        (format!("*w\n{area}{object}*W\n{object}"), 2),
+        (format!("u\n*w\n{area}*W\nU\n{object}"), 1),
+    ];
+    for (inside, left) in cases {
+        let r = legacy_read(&format!("q\n*w\n{inside}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)), "{inside}: {:?}", clip.kind);
+        assert!(wrap_of(clip).is_none(), "{inside}: {clip:?}");
+        assert_eq!(clipped.len(), 1 + usize::from(left > 0), "{inside}: {clipped:?}");
+        assert_eq!(clipped[0].children().map_or(0, Vec::len), left, "{inside}: {clipped:?}");
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{inside}: {:?}", r.warnings);
+    }
+    // The frames of linked areas are one clipping path.
+    let r = legacy_read(&format!("q\n*w\n{}{object}*W\n{square}Q\n", linked_type("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((linked_clip_frames(clip).len(), clipped.len()), (2, 2), "{:?}", a[0]);
+    // A clipping path in the wraparound text stays with its other objects.
+    for (mode, painted) in [("4", true), ("7", false)] {
+        let area = wrapped_area(mode);
+        let path = rect_path(0.0, 0.0, 40.0, 40.0);
+        let r = legacy_read(&format!("q\n*w\n{area}{path}h\nW\nn\n{object}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 2, "{:?}", a[0]);
+        assert_eq!(run_paint(clip).0.is_some(), painted);
+        let (path, objects) = clip_and_art(&clipped[0]);
+        assert!(matches!(path.kind, NodeKind::Path { clipping: true, .. }) && objects.len() == 1, "{:?}", clipped[0]);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), painted, "{:?}", r.warnings);
+    }
+    // A group with its own art keeps the mask and clips that art.
+    let r = legacy_read(&format!("q\n*w\nu\nu\n{area}U\n{object}U\n*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [wrapped, _] = children.as_slice() else { panic!("{children:?}") };
+    let [group] = wrapped.children().unwrap().as_slice() else { panic!("{wrapped:?}") };
+    let (clip, clipped) = clip_and_art(group);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 1, "{group:?}");
+}
+
+/// Hidden groups keep their type masks. A visible group passes its lock to the type mask it lifts.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_its_group_state() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let area = wrapped_area("7");
+    let own = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    let r = legacy_read(&format!("q\n{square}{own}1 Xw\n*w\n0 Xw\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [_, hidden, outside] = children.as_slice() else { panic!("{children:?}") };
+    let (mask, clipped) = clip_and_art(hidden);
+    assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.visible);
+    assert!(!hidden.visible && outside.visible);
+    assert_eq!(clipped.len(), 1);
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+
+    // So does a hidden group around wraparound text that holds nothing but type.
+    let r = legacy_read(&format!("q\n1 Xw\nu\n0 Xw\n*w\n{area}*W\nU\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [hidden, outside] = children.as_slice() else { panic!("{children:?}") };
+    assert!(matches!(clip_and_art(hidden).0.kind, NodeKind::Text(_)));
+    assert!(!hidden.visible && outside.visible);
+
+    let r = legacy_read(&format!("q\n*w\n1 Xw\n1 A\nu\n0 Xw\n0 A\n{area}U\n{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [wrapped, outside] = children.as_slice() else { panic!("{children:?}") };
+    let NodeKind::Group { children, clip: false } = &wrapped.kind else { panic!("{:?}", wrapped.kind) };
+    let [hidden, around] = children.as_slice() else { panic!("{children:?}") };
+    let (mask, clipped) = clip_and_art(hidden);
+    assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.visible);
+    assert!(!hidden.visible && hidden.locked && around.visible && outside.visible);
+    assert!(clipped.is_empty());
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+
+    for (open, close) in [("1 A\n*w\n", "*W\n"), ("*w\n1 A\nu\n", "U\n*W\n")] {
+        let r = legacy_read(&format!("q\n{open}0 A\n{area}{close}{square}Q\n"));
+        let a = art(&r.doc);
+        let (mask, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.visible && mask.locked);
+        assert_eq!(clipped.len(), 1);
+    }
+    // A group around wraparound text with nothing but type gives the type its lock and opacity too.
+    let r = legacy_read(&format!("q\n1 A\nu\n0 A\n*w\n{}*W\nU\n0 0.5 0 0 0 Xy\n{square}Q\n", wrapped_area("4")));
+    let a = art(&r.doc);
+    let (mask, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.locked);
+    assert_eq!((mask.opacity, clipped.len()), (0.5, 1));
+}
+
+/// Type that wraparound text holds and that is a mask keeps its paint, and shows with the transparency and the opacity mask
+/// of the wraparound text. Type that paints nothing needs no opacity mask.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_takes_the_look_of_its_text() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let mask = wraparound_opacity_mask(true, false);
+    let note = "blend separately";
+    for (mode, painted) in [("4", true), ("7", false)] {
+        let r = legacy_read(&format!("q\n*w\n{}{object}*W\n{mask}0 0.5 0 0 0 Xy\n{square}Q\n", wrapped_area(mode)));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(run_paint(clip).0.is_some(), painted, "{mode} Tr");
+        assert_eq!((clip.opacity, clip.extras().mask.is_some()), (if painted { 0.5 } else { 1.0 }, painted), "{mode} Tr");
+        assert_eq!((clipped[0].opacity, clipped[0].extras().mask.is_some()), (0.5, true), "{mode} Tr: the objects' group");
+        assert_eq!(r.warnings.iter().any(|w| w.contains(note)), painted, "{mode} Tr: {:?}", r.warnings);
+
+        let r = legacy_read(&format!("q\n*w\n{}{object}*W\n0 1 0 1 0 Xy\n{square}Q\n", wrapped_area(mode)));
+        let a = art(&r.doc);
+        let (_, clipped) = clip_and_art(&a[0]);
+        assert_eq!(clipped[0].knockout, Knockout::On);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(note)), painted, "{mode} Tr: {:?}", r.warnings);
+    }
+    // Type alone in wraparound text has that text's transparency over its own.
+    let own = format!("*w\n{}*W\n0 0.5 0 0 0 Xy\n", wrapped_area("4"));
+    let r = legacy_read(&format!("q\n*w\n{own}*W\n0 0.5 0 0 0 Xy\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((clip.opacity, clipped.len()), (0.25, 1), "{:?}", a[0]);
+    assert!(!r.warnings.iter().any(|w| w.contains(note)), "{:?}", r.warnings);
+    // And that text's name and XML id.
+    let named = "%_/ArtDictionary :\n%_/XMLUID : (Outer) ; (AI10_ArtUID) ,\n%_(Outer) /String (AIArtName) ,\n%_;\n%_\n";
+    let r = legacy_read(&format!("q\n*w\n{}*W\n{named}{square}Q\n", wrapped_area("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((clip.name.as_deref(), clipped.len()), (Some("Outer"), 1), "{:?}", a[0]);
+    assert_eq!(r.xml_ids.get("Outer"), Some(&Some(clip.id)));
+
+    // A group of masks inside wraparound text gives its settings to the type.
+    let group = wrap_dictionary(&["(Grouped) /String (AIArtName) ,", "12.5 /Real (AI11TextWrapOffset) ,", "1 /Bool (AI11TextWrapInvert) ,"]);
+    let own_wrap = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    for (own, offset, invert) in [("", 12.5, true), (own_wrap.as_str(), 3.0, false)] {
+        let area = wrapped_area("4");
+        let r = legacy_read(&format!("q\n*w\nu\n{area}{own}U\n{group}{mask}0 0.5 0 0 0 Xy\n{object}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!((clip.name.as_deref(), clip.opacity, clip.extras().mask.is_some()), (Some("Grouped"), 0.5, true));
+        assert_eq!(wrap_of(clip), Some(vectorcraft_doc::TextWrap { offset, invert }));
+        assert_eq!(clipped.len(), 2, "{clipped:?}");
+        assert_eq!(clipped[0].children().map(Vec::len), Some(1), "{clipped:?}");
+    }
+}
+
+/// A multi-layer mask groups its art while wraparound type keeps its look and clips the layer.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_its_look_when_multi_layer_masking_ends() {
+    let before = wrapped_area("7");
+    let before_name = wrap_dictionary(&["(Earlier mask) /String (AIArtName) ,"]);
+    let inside = wrapped_area("4");
+    let mask = wraparound_opacity_mask(true, false);
+    let object = masked(20.0);
+    for (rest, tree) in [("", "k[c p p]"), (object.as_str(), "k[c p g[p] p]")] {
+        let body = format!(
+            "{}*w\n{before}*W\n{before_name}{}{}*w\n{inside}{rest}*W\n0 0.5 0 0 0 Xy\n{mask}{}MB\n{END7}",
+            begin7("A", 1),
+            mask_start(),
+            masked(15.0),
+            masked(30.0),
+        );
+        let r = read7(&body);
+        let NodeKind::Layer { children, clip: true, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0]) };
+        let [outer, inner] = children.as_slice() else { panic!("{children:?}") };
+        assert!(matches!(outer.kind, NodeKind::Text(_)), "{outer:?}");
+        assert_eq!(outer.name.as_deref(), Some("Earlier mask"));
+        let (text, art) = clip_and_art(inner);
+        assert!(matches!(text.kind, NodeKind::Text(_)), "{text:?}");
+        assert_eq!((text.opacity, text.extras().mask.is_some()), (0.5, true));
+        assert_eq!(mask_tree(art), tree);
+    }
+}
+
+/// A multi-layer mask defined by wraparound type takes the wraparound look before the type leaves the layer.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_its_look_as_a_multi_layer_mask() {
+    let before = wrapped_area("7");
+    let before_name = wrap_dictionary(&["(Earlier mask) /String (AIArtName) ,"]);
+    let mask = wrapped_area("4");
+    let body = format!("{}*w\n{before}*W\n{before_name}Mb\n*w\n{mask}*W\n0 0.5 0 0 0 Xy\nMd\n{}MB\n{END7}", begin7("A", 1), masked(15.0));
+    let r = read7(&body);
+    let NodeKind::Layer { children, clip: true, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0]) };
+    let [outer, group] = children.as_slice() else { panic!("{children:?}") };
+    assert!(matches!(outer.kind, NodeKind::Text(_)), "{outer:?}");
+    assert_eq!(outer.name.as_deref(), Some("Earlier mask"));
+    let (text, art) = clip_and_art(group);
+    assert!(matches!(text.kind, NodeKind::Text(_)), "{text:?}");
+    assert_eq!(text.opacity, 0.5);
+    let [fill, square] = art else { panic!("{art:?}") };
+    assert!(matches!(fill.kind, NodeKind::Text(_)), "{fill:?}");
+    assert_eq!(fill.opacity, 0.5);
+    assert!(matches!(square.kind, NodeKind::Path { clipping: false, .. }), "{square:?}");
+    // Later area type flows around a mask with wrap options, so it stays in its wraparound text.
+    for (own, wraps) in [(String::new(), false), (wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]), true)] {
+        let square = masked(15.0);
+        let body = format!("{}Mb\n*w\n{mask}*W\n{own}Md\n{square}MB\n*w\n{before}{square}*W\n{END7}", begin7("A", 1));
+        let r = read7(&body);
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), wraps, "{:?}", r.warnings);
+    }
+}
+
+/// The transparency of wraparound text with only type can change how two painted types overlap.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_warns_when_painted_types_blend_separately() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let area = wrapped_area("4");
+    let mask = wraparound_opacity_mask(true, false);
+    let disabled = wraparound_opacity_mask(false, true);
+    for (look, opacity, blend, has_mask, warns) in [
+        ("0 0.5 0 0 0 Xy\n", 0.5, BlendMode::Normal, false, true),
+        ("1 1 0 0 0 Xy\n", 1.0, BlendMode::Multiply, false, true),
+        ("0 1 0 1 0 Xy\n", 1.0, BlendMode::Normal, false, true),
+        (mask.as_str(), 1.0, BlendMode::Normal, true, true),
+        (disabled.as_str(), 1.0, BlendMode::Normal, true, false),
+    ] {
+        let r = legacy_read(&format!("q\n*w\n{area}{area}*W\n{look}{square}Q\n"));
+        let a = art(&r.doc);
+        let (first, clipped) = clip_and_art(&a[0]);
+        let (second, _) = clip_and_art(&clipped[0]);
+        for text in [first, second] {
+            assert!(run_paint(text).0.is_some());
+            assert_eq!((text.opacity, text.blend, text.extras().mask.is_some()), (opacity, blend, has_mask), "{look}");
+        }
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{look}: {:?}", r.warnings);
+    }
+    let r = legacy_read(&format!("q\n*w\n{area}{}*W\n0 0.5 0 0 0 Xy\n{square}Q\n", wrapped_area("7")));
+    assert!(!r.warnings.iter().any(|w| w.contains("blend separately")), "{:?}", r.warnings);
+
+    // A single compound mask can paint several separate objects.
+    for (mode, painted) in [("4", 2), ("7", 1)] {
+        let other = wrapped_area(mode);
+        let r = legacy_read(&format!("q\n*w\n*u\n{area}{other}*U\n*W\n0 0.5 0 0 0 Xy\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(texts_in(clip).len(), 2, "{clip:?}");
+        assert_eq!(clipped.len(), painted + 1, "{clipped:?}");
+        assert!(clipped[..painted].iter().all(|n| matches!(n.kind, NodeKind::Text(_)) && n.opacity == 0.5));
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), painted > 1, "{:?}", r.warnings);
+    }
+}
+
+/// An isolated group's blend applies to its lifted type. Blending within the group can change when its art splits.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_takes_the_isolated_groups_blend() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let area = wrapped_area("4");
+    let blending = format!("*w\n{area}*W\n1 1 0 0 0 Xy\n");
+    for (rest, isolate, blend, warns) in [
+        ("", false, BlendMode::Multiply, false),
+        ("", true, BlendMode::Normal, false),
+        (object.as_str(), true, BlendMode::Normal, true),
+        (area.as_str(), true, BlendMode::Normal, true),
+    ] {
+        let r = legacy_read(&format!("q\n*w\n{blending}{rest}*W\n0 1 {} 0 0 Xy\n{square}Q\n", u8::from(isolate)));
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(run_paint(clip).0.is_some());
+        assert_eq!((clip.blend, clip.isolate), (blend, isolate), "{rest}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{rest}: {:?}", r.warnings);
+    }
+
+    // The path of a compound type mask keeps its own blend until an isolated group supplies one.
+    let path = format!("1 1 0 0 0 Xy\n{}f\n", rect_path(110.0, 0.0, 130.0, 20.0));
+    let mask = wrapped_area("7");
+    for (rest, isolate, blend, warns) in
+        [("", false, BlendMode::Multiply, false), ("", true, BlendMode::Normal, false), (object.as_str(), true, BlendMode::Multiply, true)]
+    {
+        let r = legacy_read(&format!("q\n*w\n*u\n{mask}{path}*U\n{rest}*W\n0 1 {} 0 0 Xy\n{square}Q\n", u8::from(isolate)));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(texts_in(clip).len(), 1, "{clip:?}");
+        assert_eq!(clipped[0].blend, blend, "{clipped:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{rest}: {:?}", r.warnings);
+    }
+}
+
+/// A disabled opacity mask stays with its objects, or goes on painted type alone that has no mask of its own.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_disabled_opacity_masks() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let area = wrapped_area("4");
+    let own = wraparound_opacity_mask(true, false);
+    let disabled = wraparound_opacity_mask(false, true);
+    for (objects, own, expected) in [("", "", Some(true)), ("", own.as_str(), Some(false)), (object.as_str(), "", None)] {
+        let r = legacy_read(&format!("q\n*w\n{area}{own}{objects}*W\n{disabled}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(clip.extras().mask.as_ref().map(|m| m.disabled), expected);
+        assert_eq!(clipped.len(), 1 + usize::from(!objects.is_empty()));
+        assert_eq!(clipped[0].extras().mask.as_ref().map(|m| m.disabled), (!objects.is_empty()).then_some(true));
+        assert!(!r.warnings.iter().any(|w| w.contains("blend separately") || w == read::LEGACY_MASK_LEFT_OUT), "{:?}", r.warnings);
+    }
+}
+
+/// An active group mask replaces a disabled type mask. Two active masks combine when they fit on one clipping path.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_takes_an_active_group_mask() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let area = wrapped_area("4");
+    for (own_disabled, group_clips) in [(true, true), (true, false), (false, true), (false, false)] {
+        let own = wraparound_opacity_mask(true, own_disabled);
+        let group = wraparound_opacity_mask(group_clips, false);
+        let r = legacy_read(&format!("q\n*w\n{area}{own}*W\n{group}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 1, "{:?}", a[0]);
+        let mask = clip.extras().mask.as_ref().unwrap();
+        assert!(!mask.disabled);
+        assert_eq!(mask.clip, group_clips || !own_disabled);
+        assert_eq!(mask.art.extras().mask.is_some(), group_clips && !own_disabled);
+        assert_eq!(r.warnings.iter().any(|w| w == read::LEGACY_MASK_LEFT_OUT), !group_clips && !own_disabled, "{:?}", r.warnings);
+    }
+}
+
+/// A stand-in's name, tags and XML id go on the story's first frame, which is above the other frame.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_names_the_first_linked_frame() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let dict = wrap_dictionary(&["/XMLUID : (Story) ; (AI10_ArtUID) ,", "(Linked mask) /String (AIArtName) ,", "12.5 /Real (AI11TextWrapOffset) ,"]);
+    let r = legacy_read(&format!("q\n*w\n{}*W\n{dict}/Role (Heading) XT\n{square}Q\n", linked_type("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    let [last, first] = clip.children().unwrap().as_slice() else { panic!("{clip:?}") };
+    assert_eq!(r.doc.text_threads, [vec![first.id, last.id]]);
+    assert_eq!((last.name.as_deref(), first.name.as_deref()), (None, Some("Linked mask")));
+    assert!(last.extras().attrs.is_none());
+    assert_eq!(tags(first).1, [tag("Role", "Heading")]);
+    assert_eq!(r.xml_ids.get("Story"), Some(&Some(first.id)));
+    assert_eq!([wrap_of(last), wrap_of(first)], [Some(vectorcraft_doc::TextWrap { offset: 12.5, invert: false }); 2]);
+    assert_eq!(clipped.len(), 1, "{clipped:?}");
+}
+
+/// A variable that names several masks through a stand-in binds only the first type. Linked areas count as one mask.
+#[test]
+fn legacy_wraparound_type_masks_warn_when_a_binding_reaches_only_the_first_type() {
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
+
+    let attributes =
+        [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Str("Copy")), ("docRef", XmlValue::Raw("/XMLUIDREF : (Group) ;"))];
+    let variable = xml_node(1, "variable", XmlValue::Str(""), &attributes, &[]);
+    let set = xml_element("variableSet", &[], &[xml_element("variables", &[], &[variable])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let dict = wrap_dictionary(&["/XMLUID : (Group) ; (AI10_ArtUID) ,"]);
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let story = linked_type("7");
+    let note = "a variable bound to wraparound text doesn't change all the type used as a mask in it";
+    for (library, first, second, linked, warns) in [
+        ("", area.as_str(), area.as_str(), false, false),
+        (library.as_str(), area.as_str(), area.as_str(), false, true),
+        (library.as_str(), story.as_str(), "", true, false),
+        (library.as_str(), story.as_str(), area.as_str(), true, true),
+    ] {
+        let body = format!("{library}{}q\n*w\n{first}{second}*W\n{dict}{square}Q\n{END7}", begin7("A", 0));
+        let r = read7(&body);
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        let first = if linked { clip.children().unwrap().last().unwrap() } else { clip };
+        assert!(matches!(first.kind, NodeKind::Text(_)));
+        assert_eq!(r.xml_ids.get("Group"), Some(&Some(first.id)));
+        assert_eq!(r.bindings.first().and_then(|b| b.target.as_deref()), (!library.is_empty()).then_some("Group"));
+        assert_eq!(r.warnings.iter().any(|w| w == note), warns, "{:?}", r.warnings);
+    }
+    // With other objects in it the group keeps the id, and the paint of the type is beside it.
+    for (mode, warns) in [("4", true), ("7", false)] {
+        let body = format!("{library}{}q\n*w\n{}{square}*W\n{dict}{square}Q\n{END7}", begin7("A", 0), wrapped_area(mode));
+        let r = read7(&body);
+        let a = art(&r.doc);
+        let (_, clipped) = clip_and_art(&a[0]);
+        assert_eq!(r.xml_ids.get("Group"), Some(&Some(clipped[0].id)));
+        assert_eq!(r.warnings.iter().any(|w| w == note), warns, "{:?}", r.warnings);
+    }
+}
+
+/// The stand-in fills the remaining tag slots after the type's own tags.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_merges_tags_from_its_stand_in() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let own = "/Role (Type) XT\n".repeat(63);
+    let group = "/Role (Group) XT\n/Extra (Left out) XT\n";
+    let r = legacy_read(&format!("q\n*w\nu\nu\n{}{own}U\n{group}U\n*W\n{square}Q\n", wrapped_area("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    let mut expected = vec![tag("Role", "Type"); 63];
+    expected.push(tag("Role", "Group"));
+    assert_eq!(tags(clip).1, expected);
+    assert_eq!(clipped.len(), 1, "{clipped:?}");
+    assert!(r.warnings.iter().any(|w| w.contains(read::GROUPED_TYPE_TAGS)), "{:?}", r.warnings);
+}
+
+/// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: area type in wraparound text
+/// after another one, and area type with linked areas that are painted beside a path in a compound path, some of which are
+/// past the reader's limits, or in an opacity mask's art, through whose frames the story isn't laid out.
 #[test]
 fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     const WARNING: &str = MASK_NOT_CLIPPED;
@@ -9822,37 +10513,228 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     assert_eq!(m.art.children().map(Vec::len), Some(3), "{:?}", m.art);
     assert_eq!(unclipped_texts(std::slice::from_ref(&m.art)), 2);
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Wraparound text: the type is what flows around the other objects, which it doesn't clip.
-    let area = format!("1 To\n1 0 0 1 0 0 0 Tp\n{}n\nTP\n7 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Around) Tx\nTO\n", rect_path(0.0, 0.0, 100.0, 80.0));
-    let r = legacy_read(&format!("q\n*w\n{area}{square}*W\nQ\n"));
+    // Wraparound text after another one in the clipping group: under the art of both, the type would flow around the
+    // objects of the first one too, so it clips those it flows around and not the others.
+    let area = wrapped_area("7");
+    let r = legacy_read(&format!("q\n*w\n{square}*W\n*w\n{area}{square}*W\n{square}Q\n"));
     let a = art(&r.doc);
     let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
-    let NodeKind::Group { children: wrap, clip: false } = &children[0].kind else { panic!("{:?}", children[0].kind) };
-    assert!(matches!(wrap[0].kind, NodeKind::Text(_)) && wrap.len() == 2, "{wrap:?}");
+    assert_eq!(children.len(), 3, "{children:?}");
+    let (clip, wrapped) = clip_and_art(&children[1]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{:?}", children[1]);
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Linked areas in a compound path, or in a group in one: the compound path doesn't clip the group.
-    for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
-        let r = legacy_read(&format!("q\n{open}\n{}f\n{linked}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
-        assert_eq!(unclipped_texts(&art(&r.doc)), 2, "{open}");
-        assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+    // So does an object with text wrap options of its own.
+    let own = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    let r = legacy_read(&format!("q\n{square}{own}*w\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    assert!(wrap_of(&children[0]).is_some(), "{:?}", children[0]);
+    assert!(matches!(clip_and_art(&children[1]).0.kind, NodeKind::Text(_)));
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // An earlier clipping path keeps its wrap options without blocking the lift, including paths from kept art.
+    let path = format!("{}h\nW\nn\n{own}", rect_path(0.0, 0.0, 40.0, 40.0));
+    let grouped = format!("u\n{path}U\n");
+    let kept = never_updated(&path);
+    for earlier in [&path, &grouped, &kept] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (outer, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(outer.kind, NodeKind::Path { clipping: true, .. }) && wrap_of(outer).is_some(), "{outer:?}");
+        let (clip, clipped) = clip_and_art(&clipped[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 2, "{clip:?}");
+        assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     }
-    // The type in a group inside the wraparound text.
-    let grouped = format!("u\n{area}U\n");
-    let r = legacy_read(&format!("q\n*w\n{grouped}{square}*W\nQ\n"));
-    assert_eq!(unclipped_texts(&art(&r.doc)), 1);
+    // Explicit wrap options on a stand-in move to the clipping type and leave the next mask free to lift.
+    let later = format!("*w\n{area}{square}*W\n");
+    for earlier in [format!("*w\n{area}*W\n{own}{later}"), format!("*w\nu\n{area}U\n{own}{later}*W\n")] {
+        let r = legacy_read(&format!("q\n{earlier}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && wrap_of(clip).is_some(), "{clip:?}");
+        assert!(!r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+    }
+    // A lifted path leaves earlier wrap objects in effect.
+    let r = legacy_read(&format!("q\n{square}{own}{grouped}*w\n{area}{square}*W\n{square}Q\n"));
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // A group kept in the layer can wrap the type.
+    let r = legacy_read(&format!("{grouped}*w\n{area}{square}*W\n{square}"));
+    assert!(matches!(r.doc.layers[0].kind, NodeKind::Layer { clip: false, .. }));
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // A clipping path inside an earlier container can wrap the lifted type.
+    for earlier in [format!("*w\n{path}*W\n"), format!("u\n{path}{square}U\n"), format!("q\n{path}{square}Q\n")] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        assert_eq!(children.len(), 3, "{children:?}");
+        let (outer, _) = clip_and_art(&children[0]);
+        assert!(matches!(outer.kind, NodeKind::Path { clipping: true, .. }) && wrap_of(outer).is_some(), "{outer:?}");
+        let (clip, wrapped) = clip_and_art(&children[1]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{:?}", children[1]);
+        assert!(r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+    }
+    // Objects without an outline leave area type free to clip its parent.
+    let guide = format!("{}(n) *\n", rect_path(0.0, 0.0, 40.0, 40.0));
+    let line = "0 0 m\n40 40 L\nS\n";
+    for earlier in [
+        format!("*w\n1 Xw\n{path}0 Xw\n*W\n"),
+        format!("1 Xw\nq\n0 Xw\n{path}{square}Q\n0 Xw\n"),
+        format!("*w\n{guide}*W\n"),
+        format!("*w\n{line}*W\n"),
+        format!("{line}{own}"),
+        format!("*w\nu\nu\n{line}U\nU\n*W\n"),
+        format!("u\n1 Xw\n{square}0 Xw\n{line}U\n{own}{own}"),
+        format!("*u\n{line}{line}*U\n{own}"),
+    ] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        assert!(matches!(clip_and_art(&a[0]).0.kind, NodeKind::Text(_)), "{earlier}");
+        assert!(!r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+    }
+    // An open path with three anchors supplies its group's outline without wrap options of its own.
+    let triangle = "0 0 m\n40 0 L\n40 40 L\nS\n";
+    let offset = wrap_dictionary(&["6 /Real (AI11TextWrapOffset) ,"]);
+    for (earlier, explicit) in [(format!("*w\n{triangle}*W\n"), false), (format!("u\n{line}u\n{triangle}U\nU\n{own}{offset}"), true)] {
+        let r = legacy_read(&format!("q\n{earlier}{later}{square}Q\n"));
+        assert!(r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+        if explicit {
+            let a = art(&r.doc);
+            let group = &a[0].children().unwrap()[0];
+            assert_eq!(wrap_of(group).unwrap().offset, 6.0);
+        }
+    }
+    // Lifted type that takes the wrap options of its wraparound text wraps later area type from its own group.
+    let r = legacy_read(&format!("q\nu\n*w\n{area}*W\n{own}{square}U\n{later}{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Area type stays in a group after a wrap object.
+    let r = legacy_read(&format!("q\n{square}{own}u\n*w\n{area}*W\nU\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    assert!(matches!(clip_and_art(&children[1]).0.kind, NodeKind::Text(_)) && children.len() == 3, "{children:?}");
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // A sublayer's visibility controls whether its objects, including lifted type, wrap type in the parent.
+    let earlier = [format!("{square}{own}"), format!("*w\n{area}*W\n{own}{square}")];
+    for (visible, start) in [(true, begin7("Sublayer", 0)), (false, begin7("Sublayer", 0).replacen("1 1 1 1", "0 1 1 1", 1))] {
+        for earlier in &earlier {
+            let r = legacy_read(&format!("{start}{earlier}{END7}{later}{square}"));
+            let NodeKind::Layer { clip, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0]) };
+            assert_eq!(*clip, !visible, "{earlier}");
+            assert_eq!(r.warnings.iter().any(|w| w == WARNING), visible, "{earlier}: {:?}", r.warnings);
+        }
+    }
+    // A wrap option on a compound path's subpath doesn't affect area type outside the compound path.
+    let r = legacy_read(&format!("q\n*u\n{square}{own}{square}*U\n*w\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
+    assert!(matches!(clipped[0].kind, NodeKind::Compound { .. }) && wrap_of(&clipped[0]).is_none(), "{:?}", clipped[0]);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Right in a symbol's art, where no path clips, it clips the objects it flows around too.
+    let in_group = symbol("Wrapped", &format!("*w\n{area}{square}*W\n"), 5);
+    let defs = symbols(&in_group.replacen("Ae\nu\n", "Ae\n", 1).replacen("*W\nU\n", "*W\n", 1));
+    let r = read_ok(&(defs + &layer("")));
+    assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+    let (clip, wrapped) = clip_and_art(&r.doc.symbols[0].art);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{:?}", r.doc.symbols[0].art);
+    // Nothing flows around hidden objects: the type clips it all.
+    let r = legacy_read(&format!("q\n*w\n1 Xw\n{square}0 Xw\n*W\n*w\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Point type flows around nothing: it clips them all.
+    let r = legacy_read(&format!("q\n*w\n{square}*W\n*w\n{}{square}*W\n{square}Q\n", point_type("7 Tr", "Hi")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Painted linked areas beside a path in a compound path, or in a group in one: the compound path doesn't clip the
+    // group. A long story there loses a frame, as outside one.
+    for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
+        let painted = |mode| (format!("0 g\n1 0 0 XA\n1 w\n{}", linked_type(mode)), 2);
+        for (story, texts) in [painted("4"), painted("5"), painted("6"), (long.clone(), 1)] {
+            let r = legacy_read(&format!("q\n{open}\n{}f\n{story}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
+            assert_eq!(unclipped_texts(&art(&r.doc)), texts, "{open}");
+            assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+        }
+    }
     // An opacity mask's art clips on its own, also on an object in wraparound text.
     let mask_art: String =
         format!("{}1 g\n{}f\n", point_type("7 Tr", "Hi"), rect_path(0.0, 0.0, 100.0, 100.0)).lines().map(|l| format!("%_{l}\n")).collect();
     let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
     let r = legacy_read(&format!("q\n*w\n{area}{square}{mask}*W\nQ\n"));
-    assert!(r.warnings.iter().filter(|w| *w == WARNING).count() == 1, "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     let a = art(&r.doc);
-    let NodeKind::Group { children, .. } = &a[0].kind else { panic!("{:?}", a[0].kind) };
-    let NodeKind::Group { children: wrap, .. } = &children[0].kind else { panic!("{:?}", children[0].kind) };
+    let (_, clipped) = clip_and_art(&a[0]);
+    let NodeKind::Group { children: wrap, clip: false } = &clipped[0].kind else { panic!("{:?}", clipped[0].kind) };
     let Some(m) = wrap.iter().find_map(|n| n.extras().mask.clone()) else { panic!("{wrap:?}") };
     let NodeKind::Group { children: in_mask, clip: true } = &m.art.kind else { panic!("{:?}", m.art.kind) };
     assert!(matches!(in_mask[0].kind, NodeKind::Text(_)) && in_mask.len() == 2, "{in_mask:?}");
+}
+
+/// Point and path masks move out of a group with an area mask that stays.
+#[test]
+fn legacy_wraparound_keeps_only_area_masks_after_earlier_wrap_objects() {
+    use vectorcraft_doc::TextKind;
+
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let on_path = "2 To\n1 0 0 1 0 0 0 Tp\n10 10 m\n110 10 L\nN\nTP\n7 Tr\n/_Helvetica 12 Tf\n(Path) Tx\nTO\n";
+    for (text, painted) in [(point_type("4 Tr", "Point"), true), (on_path.to_string(), false)] {
+        let r = legacy_read(&format!("q\n*w\n{square}*W\n*w\n{area}{text}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (outer, clipped) = clip_and_art(&a[0]);
+        let NodeKind::Text(outer_text) = &outer.kind else { panic!("{outer:?}") };
+        assert!(match outer_text.kind {
+            TextKind::Point => painted,
+            TextKind::OnPath { .. } => !painted,
+            TextKind::Area { .. } => false,
+        });
+        assert_eq!(clipped.len(), 3, "{clipped:?}");
+        let (inner, wrapped) = clip_and_art(&clipped[1]);
+        assert!(matches!(&inner.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+        assert_eq!(wrapped.len(), 1, "{wrapped:?}");
+        assert_eq!([wrap_of(outer), wrap_of(inner)], [None; 2]);
+        assert!(wrap_of(&wrapped[0]).is_some());
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), painted, "{:?}", r.warnings);
+    }
+}
+
+/// Wraparound type masks stay in the kept art, and the following name applies to the whole legacy text object.
+#[test]
+fn legacy_text_keeps_wraparound_type_masks_inside_its_art() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let name = wrap_dictionary(&["(Legacy text) /String (AIArtName) ,"]);
+    for (before, after) in [("", ""), ("u\n", "U\n")] {
+        for mask in [area.clone(), format!("u\n{area}U\n")] {
+            let object = never_updated(&format!("{before}*w\n{mask}{square}*W\n{after}"));
+            let r = legacy_read(&format!("q\n{object}{name}{square}Q\n"));
+            let a = art(&r.doc);
+            let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{a:?}") };
+            let [object, _] = children.as_slice() else { panic!("{children:?}") };
+            assert_eq!(object.name.as_deref(), Some("Legacy text"));
+            let wrap = if before.is_empty() { object } else { &object.children().unwrap()[0] };
+            let (clip, clipped) = clip_and_art(wrap);
+            assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 1, "{wrap:?}");
+            assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+        }
+    }
+}
+
+/// Kept art in a legacy text dictionary can wrap area type when the object shows.
+#[test]
+fn legacy_text_passes_wrap_from_its_visible_art() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let object = never_updated(&format!("*w\n{square}*W\n"));
+    for (earlier, visible) in [(object.clone(), true), (format!("1 Xw\n{object}0 Xw\n"), false)] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let group = if visible { &a[0].children().unwrap()[1] } else { &a[0] };
+        assert!(matches!(clip_and_art(group).0.kind, NodeKind::Text(_)), "{group:?}");
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), visible, "{earlier}: {:?}", r.warnings);
+    }
 }
 
 /// The clipping path and the other children of the clipping group `n`.
@@ -10277,6 +11159,149 @@ fn the_frame_of_type_used_as_a_mask_in_a_compound_path_is_not_clipped() {
     }
 }
 
+/// Unpainted area type in two linked areas, used as a mask, with large letters of `size` points in the first one.
+fn large_linked_type(size: u32) -> String {
+    linked_type("7").replace("(Linked )", "(HO )").replace("/_Helvetica 12 Tf", &format!("/_Helvetica {size} Tf"))
+}
+
+/// The groups of linked frames in `clip`, a clipping path made of type and paths: each has the ids of its frames in story
+/// order.
+#[track_caller]
+fn linked_stories_in(clip: &Node) -> Vec<Vec<vectorcraft_doc::NodeId>> {
+    let holds_type = |n: &Node| n.children().is_some_and(|c| c.iter().any(|c| matches!(c.kind, NodeKind::Text(_))));
+    let members = clip.children().into_iter().flatten().filter(|n| holds_type(n));
+    members.map(|n| linked_clip_frames(n).into_iter().rev().collect()).collect()
+}
+
+/// Area type in linked areas that is alone in a compound path is the clipping path itself, one group of its frames, which
+/// stay threaded. So it is in a group, a clipping group or a compound path there. An opacity mask of that group goes to
+/// every frame, and the type still clips.
+#[test]
+fn legacy_linked_area_type_alone_in_a_compound_path_clips_as_one_clipping_path() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    let mask = wraparound_opacity_mask(true, false);
+    let alone = [
+        (linked.clone(), 0),
+        (format!("u\n{linked}U\n"), 0),
+        (format!("q\n{linked}Q\n"), 0),
+        (format!("u\nq\n{linked}Q\nU\n"), 0),
+        (format!("*u\n{linked}*U\n"), 0),
+        (format!("u\n{linked}U\n{mask}"), 2),
+    ];
+    for (parts, masked) in alone {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        let frames: Vec<_> = linked_clip_frames(clip).into_iter().rev().collect();
+        assert_eq!((frames.len(), rest.len()), (2, 1), "{parts}: {:?}", a[0]);
+        assert_eq!(r.doc.text_threads, [frames], "{parts}");
+        assert_eq!(texts_in(clip).iter().filter(|n| n.extras().mask.is_some()).count(), masked, "{parts}");
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+        assert!(check_clip_area(clip, |lettered, _| lettered)[0] > 0, "{parts}");
+    }
+}
+
+/// Beside a path in a compound path, area type in linked areas is one part of the clipping path, as the letters of one text
+/// object are: the clip is what one compound path of those letters and the path gives. A path that winds against the letters
+/// cuts them, as any does under the even-odd rule.
+#[test]
+fn legacy_linked_area_type_in_a_compound_path_clips_with_its_paths() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = large_linked_type(20);
+    let rect = [5.0, 10.0, 25.0, 45.0];
+    let in_rect = |p: Point| (5.0..25.0).contains(&p.x) && (55.0..90.0).contains(&p.y);
+    for (even_odd, with, type_first) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+        let path = clip_rect(rect, with);
+        let parts = if type_first { format!("{linked}{path}") } else { format!("{path}{linked}") };
+        let r = legacy_read(&format!("{} XR\nq\n*u\n{parts}*U\n{square}Q\n", u8::from(even_odd)));
+        let label = format!("even-odd {even_odd}, with the letters {with}, type first {type_first}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{label}");
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (2, 1), "{label}: {:?}", a[0]);
+        assert_eq!(linked_stories_in(clip), r.doc.text_threads, "{label}");
+        let cuts = even_odd || !with;
+        let counts = check_clip_area(clip, |lettered, p| if cuts { lettered != in_rect(p) } else { lettered || in_rect(p) });
+        assert_eq!(counts.map(|n| n > 0), [true, cuts, true, true], "{label}: {counts:?}");
+    }
+}
+
+/// Under nonzero, paths clip with linked type over the first frame and on both sides of the frame that winds against it, but
+/// a path over that frame warns, and the paths clip without type. Under even-odd, they clip with linked type in every place.
+#[test]
+fn legacy_linked_area_type_with_mixed_frame_orientations_clips_by_path_overlap() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = large_linked_type(20).replace("1 0 0 1 60 40 0 Tp", "-1 0 0 1 110 40 0 Tp");
+    // The frame that winds against the first one is from x 60 to x 110.
+    for (at, over_mirrored) in [(vec![5.0], false), (vec![65.0], true), (vec![5.0, 120.0], false), (vec![5.0, 120.0, 65.0], true)] {
+        let paths: String = at.iter().map(|x| clip_rect([*x, 10.0, x + 20.0, 45.0], true)).collect();
+        for rule in [0, 1] {
+            let r = legacy_read(&format!("{rule} XR\nq\n*u\n{linked}{paths}*U\n{square}Q\n"));
+            let label = format!("{rule} XR, paths at x {at:?}");
+            let unclips_type = rule == 0 && over_mirrored;
+            if unclips_type {
+                assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{label}: {:?}", r.warnings);
+            } else {
+                assert!(r.warnings.is_empty(), "{label}: {:?}", r.warnings);
+            }
+            let a = art(&r.doc);
+            let (clip, _) = clip_and_art(&a[0]);
+            assert_eq!(texts_in(clip).len(), if unclips_type { 0 } else { 2 }, "{label}");
+        }
+    }
+}
+
+/// Two linked stories in a compound path are two parts: where their letters lie over each other they clip under the nonzero
+/// winding number rule, and cut each other under the even-odd rule.
+#[test]
+fn legacy_linked_stories_in_a_compound_path_are_parts_of_their_own() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (linked, larger) = (large_linked_type(20), large_linked_type(24));
+    for even_odd in [false, true] {
+        let r = legacy_read(&format!("{} XR\nq\n*u\n{linked}{larger}*U\n{square}Q\n", u8::from(even_odd)));
+        assert_eq!(r.warnings, Vec::<String>::new(), "even-odd {even_odd}");
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (4, 1), "even-odd {even_odd}: {:?}", a[0]);
+        assert_eq!(r.doc.text_threads.len(), 2, "even-odd {even_odd}");
+        assert_eq!(linked_stories_in(clip), r.doc.text_threads, "even-odd {even_odd}");
+        let letters: Vec<_> = texts_in(clip).into_iter().map(vectorcraft_effects::clip_outline).collect();
+        let counts = check_clip_area(clip, |_, p| {
+            let over = letters.iter().filter(|l| covers(l, p)).count();
+            if even_odd { over % 2 != 0 } else { over > 0 }
+        });
+        assert_eq!(counts.map(|n| n > 0), [true, even_odd, false, true], "even-odd {even_odd}: {counts:?}");
+    }
+}
+
+/// Each layer's copy of a multi-layer mask that is a compound path with linked type has the frames of every story threaded on
+/// their own.
+#[test]
+fn a_multi_layer_mask_can_be_a_compound_path_with_linked_type() {
+    let linked = linked_type("7");
+    let path = clip_rect([5.0, 10.0, 25.0, 45.0], false);
+    for (parts, stories) in [(linked.clone(), 1), (format!("{linked}{path}"), 1), (format!("{path}{linked}{linked}"), 2)] {
+        let body = format!("{}Mb\n*u\n{parts}*U\nMd\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0));
+        let r = read7(&body);
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+        assert_eq!(r.doc.layers.len(), 2, "{parts}");
+        let mut threads = vec![];
+        for l in &r.doc.layers {
+            let [group] = l.children().unwrap().as_slice() else { panic!("{parts}: {l:?}") };
+            let (clip, art) = clip_and_art(group);
+            assert_eq!(art.len(), 1, "{parts}: {art:?}");
+            let alone = clip.children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Text(_)));
+            let found = if alone { vec![linked_clip_frames(clip).into_iter().rev().collect()] } else { linked_stories_in(clip) };
+            assert_eq!(found.iter().map(Vec::len).collect::<Vec<_>>(), vec![2; stories], "{parts}");
+            threads.extend(found);
+        }
+        assert_eq!(r.doc.text_threads, threads, "{parts}");
+        let ids: std::collections::HashSet<_> = threads.iter().flatten().collect();
+        assert_eq!(ids.len(), 4 * stories, "each layer has frames of its own: {parts}");
+    }
+}
+
 /// A multi-layer mask can be a compound path with type. Each layer has a copy of it, with its strokes over the layer's
 /// masked objects. Its fills are painted once. So it is with type alone, in a compound path or not.
 #[test]
@@ -10368,8 +11393,10 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipp
     // The layer, the groups, the clipping group, the group over it that strokes need, the clipping path, a compound path and
     // a path.
     let most = vectorcraft_doc::MAX_DEPTH - 6;
-    for (groups, clips) in [(most, true), (most + 1, false)] {
-        let parts = format!("{}{}", point_type("7 Tr", "Hi"), rect(false).replace("W\n", ""));
+    // The group of a linked story's frames and a frame are as deep as a compound path and a path.
+    let (point, linked) = (point_type("7 Tr", "Hi"), linked_type("7"));
+    for (text, groups, clips) in [(&point, most, true), (&point, most + 1, false), (&linked, most, true), (&linked, most + 1, false)] {
+        let parts = format!("{text}{}", rect(false).replace("W\n", ""));
         let r = legacy_read(&format!("{}q\n*u\n{parts}*U\n{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)));
         let mut node = art(&r.doc)[0].clone();
         for _ in 0..groups {
@@ -14315,6 +15342,12 @@ fn a_path_with_several_gradient_fills_comes_in_as_itself_where_its_look_places_t
     // Two fills of one swatch: which placement is whose isn't known, so the drawn look stays.
     let same = read_ok(&format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n{defs}{}", two_gradient_style("A", "A"), layer(&square("A", "A"))));
     assert!(same.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", same.warnings);
+    // Nor is it for one swatch that the look has at two places; twice at one place, it is still one.
+    for (again, stays) in [(50.0, false), (20.0, true)] {
+        let twice = format!("0 Ae\nu\n{}{}{}U\n%_{hidden_rect}f\n1 (Glow) XW\n", look("A", 0.0), look("B", 50.0), look("B", again));
+        let twice = read_ok(&format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n{defs}{}", two_gradient_style("A", "B"), layer(&twice)));
+        assert_eq!(twice.warnings.iter().any(|w| w.contains("drawn look")), stays, "{again}: {:?}", twice.warnings);
+    }
     // One gradient over a solid fill, on a path filled with that gradient placed elsewhere: the
     // gradient lies where the drawn look has it, not where the path's own fill does.
     let one = two_gradient_style("A", "B").replace("1 (A) 0 0 0 1 1 0 0 1 0 0 Bg\n", "0 0 0 1 0 0 0 Xa\n");
@@ -14603,6 +15636,157 @@ fn listed_styles_replace_the_default_graphic_styles_and_link_their_objects() {
     assert_eq!(a[0].extras().graphic_style, Some(2));
 }
 
+/// A graphic style whose stroke filter paints with a gradient comes in with that gradient on its
+/// stroke, at its angle; a path with the style keeps its drawn look.
+#[test]
+fn a_graphic_style_with_a_gradient_stroke_comes_in() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let rim = "/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+               1 Bb\n2 (Sky) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+               /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n;\n";
+    let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[rim.to_string()], &["Rim"]), layer(&styled_square("Rim"))));
+    assert_eq!(style_names(&r.doc), [("Rim".to_string(), 1)]);
+    let stroke = r.doc.graphic_styles[0].appearance.stroke().expect("the style's stroke");
+    let Paint::Gradient(g) = &stroke.paint else { panic!("{stroke:?}") };
+    assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.angle, g.geom, stroke.width), (GradientKind::Linear, 2, 90.0, None, 2.0));
+    let graded = |n: &Node| n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
+    assert!(!r.doc.any_node(graded), "{:#?}", art(&r.doc));
+    assert!(r.doc.any_node(|n| fill(n).color() == Some(Color::rgb(1.0, 0.0, 0.0))), "the drawn look's red square: {:#?}", art(&r.doc));
+}
+
+/// Type takes a gradient stroke of its art style where its drawn look has the gradient, linked to its
+/// swatch, and a hidden one, which the look doesn't have, fitted to the type. When the look has the
+/// gradient at two places, a fill has it too or an effect of the style moves it, the stroke's place
+/// isn't known, and a look without it draws a stroke that shows another way: the type takes no style
+/// and the look stays. So it does when the look has the gradient of a fill at two places and no
+/// effect of the style makes copies.
+#[test]
+fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let sky = format!("{sky}{}", sky.replace("(Sky)", "(Sun)"));
+    let own = on_hidden_lines("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n");
+    let graded = |x: f64| format!("Bb\n1 (Sky) {x} 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let moved = |visible: u8| {
+        format!(
+            "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n{visible} /Visible ,\n/Dictionary : /NotRecorded ,\n\
+             5 /Real (moveH_Pts) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n"
+        )
+    };
+    // The paints that the type takes from art style `edge`, over `look`.
+    let read_type = |edge: String, look: &str| {
+        // The look's state block has Knockout Group at Neutral, as the style has it.
+        let object = format!("0 Ae\nu\n{look}U\n0 1 0 2 0 Xy\n0 0 Xd\n6 () XW\n{own}1 (Edge) XW\n");
+        let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[edge], &["Edge"]), layer(&object)));
+        let mut slots = vec![];
+        r.doc.walk(|n| {
+            if slot_of(n.name.as_deref()).is_some() {
+                slots.push(n.clone());
+            }
+        });
+        let [slot] = slots.as_slice() else { panic!("one text object: {:#?}", art(&r.doc)) };
+        // Fitted, the stroke is the panel style's own, and the type links to it.
+        let fitted = slot.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(g) if g.geom.is_none()));
+        assert_eq!(slot.extras().graphic_style.is_some(), fitted, "{slot:?}");
+        slot.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()
+    };
+    // `under`: the paint of a fill under the stroke, when it has one.
+    let read_stroke_at = |opacity: u8, shown: u8, effect: &str, under: Option<&str>, look: &str| {
+        let under = under.map_or(String::new(), |paint| {
+            format!(
+                "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                 /FillStyle : 0 O\n{paint}0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n"
+            )
+        });
+        let mut stroke = format!(
+            "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
+             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+             1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n"
+        );
+        // A stroke's opacity is in a filter beside it.
+        if opacity != 1 {
+            stroke = format!(
+                "/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}\
+                 /BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                 /BlendStyle : 0 {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n"
+            );
+        }
+        let edge = format!(
+            "/KnownStyle :\n(Edge) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{effect}\
+             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}\
+             /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{under};\n /Part ,\n;\n"
+        );
+        read_type(edge, look)
+    };
+    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| read_stroke_at(1, shown, effect, under, look);
+    let read = |effect: &str, look: &str| read_stroke(1, effect, None, look);
+    let one = |paints: Vec<Paint>, what: &str| match paints.as_slice() {
+        [Paint::Gradient(g)] => (g.swatch.clone(), g.geom),
+        other => panic!("{what}: {other:?}"),
+    };
+    let sky_link = Some("Sky".to_string());
+    let (link, place) = one(read("", &graded(20.0)), "placed once");
+    assert_eq!(link, sky_link);
+    assert!(place.is_some_and(|p| (p.start.x - 20.0).abs() < 1e-6 && (p.end.x - 30.0).abs() < 1e-6), "{place:?}");
+    assert_eq!(one(read("", &format!("{0}{0}", graded(20.0))), "twice at one place").1, place);
+    assert_eq!(one(read(&moved(0), &graded(20.0)), "a hidden effect").1, place);
+    // What the look has of the gradient elsewhere at 0% opacity isn't the stroke's, above it or below.
+    let unseen = format!("0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", graded(50.0));
+    for look in [format!("{unseen}{}", graded(20.0)), format!("{}{unseen}", graded(20.0))] {
+        assert_eq!(one(read("", &look), "beside one at 0% opacity").1, place, "{look}");
+    }
+    let red = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(one(read_stroke(0, "", None, &red), "a hidden stroke"), (sky_link.clone(), None));
+    assert_eq!(one(read_stroke_at(0, 1, "", None, &red), "a stroke at 0% opacity"), (sky_link, None));
+    let otherwise = read("", &red);
+    assert!(otherwise.is_empty(), "drawn without the gradient: {otherwise:?}");
+    let undrawn = read("", &format!("{red}{}", on_hidden_lines(&format!("0 Ae\nu\n{}U\n", graded(20.0)))));
+    assert!(undrawn.is_empty(), "the gradient only on lines that aren't drawn: {undrawn:?}");
+    let clear = format!("0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", graded(20.0));
+    assert_eq!(one(read("", &clear), "a look at 0% opacity").1, place);
+    let clear = read("", &format!("{clear}{red}"));
+    assert!(clear.is_empty(), "the gradient only on a path at 0% opacity: {clear:?}");
+    let apart = read("", &format!("{}{}", graded(20.0), graded(50.0)));
+    assert!(apart.is_empty(), "at two places: {apart:?}");
+    let effect = read(&moved(1), &graded(20.0));
+    assert!(effect.is_empty(), "moved by an effect: {effect:?}");
+    // Over a solid fill the stroke is still read; the one place of a gradient that a fill has too may
+    // be the fill's.
+    let over_blue = read_stroke(1, "", Some("0 0 0 0 0 0 1 Xa\n"), &graded(20.0));
+    assert!(matches!(over_blue.as_slice(), [Paint::Solid { .. }, Paint::Gradient(g)] if g.geom == place), "{over_blue:?}");
+    let shared = read_stroke(1, "", Some("1 (Sky) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &graded(20.0));
+    assert!(shared.is_empty(), "the fill's gradient too: {shared:?}");
+    // A fill with a gradient of its own is placed as the look has it too, unless that is at two places.
+    let sun = |x: f64| graded(x).replace("(Sky)", "(Sun)");
+    let over_sun = |look: &str| read_stroke(1, "", Some("1 (Sun) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &format!("{look}{}", graded(20.0)));
+    let once = over_sun(&format!("{0}{0}", sun(50.0)));
+    let [Paint::Gradient(fill), Paint::Gradient(stroke)] = once.as_slice() else { panic!("{once:?}") };
+    assert_eq!((fill.swatch.as_deref(), stroke.geom), (Some("Sun"), place));
+    assert!(fill.geom.is_some_and(|p| (p.start.x - 50.0).abs() < 1e-6 && (p.end.x - 60.0).abs() < 1e-6), "{fill:?}");
+    let fill_apart = over_sun(&format!("{}{}", sun(50.0), sun(80.0)));
+    assert!(fill_apart.is_empty(), "the fill's gradient at two places: {fill_apart:?}");
+    // A Transform's copies are at places of their own, below the object: the fill takes the topmost.
+    let sun_fill = |effect: &str| fill_style_with("Edge", "1 (Sun) 0 0 0 1 1 0 0 1 0 0 Bg\n", effect);
+    let row = format!("{}{}", sun(55.0), sun(50.0));
+    let copied = moved(1).replace("(moveH_Pts) ,\n", "(moveH_Pts) ,\n1 /Int (numCopies) ,\n");
+    let (link, first) = one(read_type(sun_fill(&copied), &row), "copied by an effect");
+    assert_eq!((link.as_deref(), first.map(|p| p.start.x.round())), (Some("Sun"), Some(50.0)));
+    // GUARDS: a path at 0% opacity over them placed the fill, though it draws nothing.
+    let clear_on_top = format!("{row}0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", sun(80.0));
+    let (_, top) = one(read_type(sun_fill(&copied), &clear_on_top), "copies below a path at 0% opacity");
+    assert_eq!(top, first);
+    let objects_off = copied.replace("1 /Int (numCopies) ,\n", "1 /Int (numCopies) ,\n0 /Bool (transformObjects) ,\n");
+    for effect in [String::new(), moved(1), copied.replace("1 /Visible", "0 /Visible"), objects_off] {
+        let apart = read_type(sun_fill(&effect), &row);
+        assert!(apart.is_empty(), "without copies: {effect} {apart:?}");
+    }
+    // A part of the look on `%_` lines, which isn't drawn, places nothing that the look draws.
+    let part = on_hidden_lines(&format!("0 Ae\nu\n{}U\n", sun(80.0)));
+    let (_, drawn) = one(read_type(sun_fill(""), &format!("{part}{}", sun(50.0))), "beside a part that isn't drawn");
+    assert_eq!(drawn.map(|p| p.start.x.round()), Some(50.0));
+}
+
 #[test]
 fn only_listed_styles_that_are_defined_and_read_come_in_once() {
     // `Lit` paints with a gradient placed on each object; `Missing` has no definition.
@@ -14700,6 +15884,7 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
     // A compound path whose hidden member is filled with a pattern the file doesn't have.
     let hidden_pattern =
         format!("*u\n1 Xw\n(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n0 Xw\n{}*U\n", rect_path(40.0, 0.0, 50.0, 10.0), square(20.0));
+    let deep = vectorcraft_doc::MAX_DEPTH - 4;
     // The file's data stays in comment lines, which start with one `%`.
     let hide =
         |own: &str| own.lines().map(|l| if l.starts_with('%') && own == placed { format!("{l}\n") } else { hidden_once(l) }).collect::<String>();
@@ -14732,8 +15917,14 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
         ("one whose mask is disabled", group(square(20.0)) + &mask(1, &instance("Absent", at)), true),
         ("one whose mask has an object that kept its drawn look", group(square(20.0)) + &mask(0, &styled), true),
         ("one whose mask has a hidden group with such an image", group(square(20.0)) + &mask(0, &format!("1 Xw\nu\n0 Xw\n{image}U\n0 Xw\n")), true),
-        // Painted type in linked areas doesn't clip the square, as it does in the file.
-        ("type used as a mask that doesn't clip", group(format!("q\n{}{}Q\n", linked_type("4"), square(20.0))), false),
+        // Painted type in linked areas clips the square, as it does in the file, and has outlines to paint.
+        ("painted linked type used as a mask", group(format!("q\n{}{}Q\n", linked_type("4"), square(20.0))), true),
+        // In groups nested this deep there is no room for the group that clips.
+        (
+            "type used as a mask that doesn't clip",
+            group(format!("{}q\n{}{}Q\n{}", "u\n".repeat(deep), linked_type("4"), square(20.0), "U\n".repeat(deep))),
+            false,
+        ),
         ("type with no story", group("/AI11Text :\n0 /FreeUndo ,\n;\n".into()), false),
         ("a group that type clips", format!("q\n{}{}Q\n", square(0.0), slot_object(4)), false),
     ] {
@@ -15050,9 +16241,16 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     // Its look holds the instance, whose area is left out of the comparison with the page.
     assert_eq!(r.restyled_instances, [a[0].id]);
     // GUARDS: the look left out a box of a size that no art has: it was measured without the symbol's.
-    assert_eq!(r.restyled, []);
+    // The square that stands for a symbol not yet read was left out too.
+    assert!(r.restyled.is_empty(), "{:?}", r.restyled);
+
+    // GUARDS: the instance's own box was left out beside a look of paths, which hid an instance drawn elsewhere.
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
-    assert_eq!((r.restyled_instances.len(), r.restyled.len()), (1, 1), "a look drawn as a path has its box");
+    let a = art(&r.doc);
+    assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::SymbolInstance { .. })), "{a:#?}");
+    let [(_, look)] = r.restyled[..] else { panic!("{:?}", r.restyled) };
+    assert_eq!((look.width(), look.height()), (8.0, 8.0), "a look drawn as a path has its box");
+    assert!(r.restyled_instances.is_empty(), "{:?}", r.restyled_instances);
 
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
     let a = art(&r.doc);
@@ -15066,6 +16264,101 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     let mut live = 0;
     vectorcraft_doc::swatches::walk_with_masks(&outer.art, &mut |n| live += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
     assert_eq!(live, 0, "{:#?}", outer.art);
+}
+
+/// A group with a style of effects whose drawn look holds a symbol instance comes in as the group with
+/// its instance, and its area is left out of the comparison with the page, as an instance's own is. A
+/// hidden instance leaves the group in it, and only what the look shows is left out.
+#[test]
+fn a_styled_group_showing_an_instance_is_left_out_of_the_page_check() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let placed = instance("Dot", [2.0, 0.0, 0.0, -2.0, 20.0, 50.0]);
+    for shown in [true, false] {
+        let state = format!("0 A\n0 Xw\n{square}0 A\n{} Xw\n", u8::from(!shown));
+        let members = format!("{state}{placed}9 () XW\n0 Xw\n");
+        let hidden: String = members.lines().map(|l| format!("%_{l}\n")).collect();
+        let group = format!("0 Ae\nu\n{members}U\n%_u\n{hidden}%_U\n1 (Shadow) XW\n");
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&group)));
+        let a = art(&r.doc);
+        let [n] = a.as_slice() else { panic!("shown: {shown}: {a:#?}") };
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "shown: {shown}: {n:#?}");
+        assert_eq!(n.appearance.effects.len(), 1, "shown: {shown}: {:?}", n.appearance);
+        let Some([red, dot]) = n.children().map(Vec::as_slice) else { panic!("shown: {shown}: {n:#?}") };
+        assert!(matches!(dot.kind, NodeKind::SymbolInstance { .. }), "shown: {shown}: {dot:#?}");
+        assert_eq!(dot.visible, shown);
+        let noted = if shown { vec![n.id] } else { vec![] };
+        assert_eq!(r.restyled_instances, noted, "shown: {shown}");
+        if !shown {
+            assert_eq!(r.restyled, [(n.id, red.visual_bounds().unwrap())], "the hidden instance's box isn't left out");
+        }
+    }
+}
+
+/// The box of a styled group's drawn look is left out of the comparison with the page only where the
+/// clipping group round it shows it, and not at all when the layer is hidden or the group round it is
+/// at 0% opacity.
+#[test]
+fn the_box_of_a_drawn_look_is_what_shows_of_it() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("0 A\n0 Xw\n{RED}{}f\n", rect_path(0.0, 0.0, 40.0, 40.0));
+    let hidden: String = square.lines().map(|l| format!("%_{l}\n")).collect();
+    let group = format!("0 Ae\nu\n{square}U\n%_u\n{hidden}%_U\n1 (Shadow) XW\n");
+    let clipped = format!("q\n{group}{}h\nW\nn\nQ\n", rect_path(10.0, 0.0, 20.0, 40.0));
+    let on = |art: &str| read_ok(&(styles.clone() + art));
+    let whole = on(&layer(&group));
+    let [(_, all)] = whole.restyled[..] else { panic!("{:?}", whole.restyled) };
+    assert_eq!((all.width(), all.height()), (40.0, 40.0));
+    let r = on(&layer(&clipped));
+    let [(_, cut)] = r.restyled[..] else { panic!("{:?}", r.restyled) };
+    assert_eq!(cut, Rect::new(all.x0 + 10.0, all.y0, all.x0 + 20.0, all.y1));
+    let r = on(&layer(&group).replacen("1 1 1 1", "0 1 1 1", 1));
+    assert!(!r.doc.layers[0].visible);
+    assert!(r.restyled.is_empty(), "{:?}", r.restyled);
+    // GUARDS: a look in a group at 0% opacity hid a difference of other art from the page check.
+    let r = on(&layer(&format!("0 Ae\nu\n{group}U\n1 0 0 2 0 Xy\n0 0 Xd\n6 () XW\n")));
+    let a = art(&r.doc);
+    assert_eq!(a.iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.0], "{a:#?}");
+    // The page check leaves out the boxes of what isn't in `undrawn`.
+    let undrawn = undrawn(&r.doc);
+    assert!(r.restyled.iter().all(|(id, _)| undrawn.contains(id)), "{:?}", r.restyled);
+}
+
+/// An object whose drawn look is at 0% opacity shows nothing: neither the box of its look nor, for a
+/// symbol instance, its symbol's art is left out of the comparison with the page.
+#[test]
+fn a_look_at_no_opacity_is_not_left_out_of_the_page_check() {
+    /// The object at an opacity.
+    type Make<'a> = &'a dyn Fn(&str) -> String;
+
+    // GUARDS: a difference of other art in the box went unseen.
+    let head = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]) + &symbols(&symbol("Dot", &dot(), 5));
+    let square = |opacity: &str| styled_square("Shadow").replacen("U\n", &format!("U\n1 {opacity} 0 2 0 Xy\n6 () XW\n%_0 1 0 0 0 Xy\n"), 1);
+    let placed = |opacity: &str| styled_instance("Shadow", true).replacen("1 0.6 0", &format!("1 {opacity} 0"), 1);
+    let makes: [(&str, Make<'_>); 2] = [("square", &square), ("instance", &placed)];
+    for (what, make) in makes {
+        for (opacity, shows) in [("0.6", true), ("0", false)] {
+            let r = read_ok(&(head.clone() + &layer(&make(opacity))));
+            let a = art(&r.doc);
+            let [n] = a.as_slice() else { panic!("{what} at {opacity}: {a:#?}") };
+            assert_eq!((n.appearance.effects.len(), n.opacity > 0.0), (1, shows), "{what} at {opacity}: {n:#?}");
+            assert_eq!(!r.restyled.is_empty() || !r.restyled_instances.is_empty(), shows, "{what} at {opacity}");
+        }
+    }
+}
+
+/// A drawn look that stays, for want of its style, keeps the keys of a live blend in it, which the file
+/// has on `%_` lines as it has the styled object.
+#[test]
+fn a_look_that_stays_keeps_the_keys_of_its_blend() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+    let r = read_ok(&layer(&format!("0 Ae\nu\n{blend}U\n%_{hidden_rect}f\n1 (Missing) XW\n")));
+    let a = art(&r.doc);
+    let [look] = a.as_slice() else { panic!("{a:#?}") };
+    let Some([blend]) = look.children().map(Vec::as_slice) else { panic!("{look:#?}") };
+    let NodeKind::Blend { children, .. } = &blend.kind else { panic!("{look:#?}") };
+    assert_eq!(children.len(), 2, "{children:#?}");
 }
 
 /// An envelope on `%_` lines after its drawn look takes its style across the plugin's `XP`: a live
@@ -15155,6 +16448,298 @@ fn styled_objects_in_a_hidden_group_leave_no_area_out() {
     }
 }
 
+/// The drawn art kept for a live envelope is linked to the graphic style the envelope is linked to: it
+/// may take the envelope's place again.
+#[test]
+fn the_drawn_art_of_a_live_envelope_keeps_its_graphic_style() {
+    let drawn = envelope_content();
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &drawn, 2, &drawn);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let styled = format!("0 Ae\nu\n{drawn}U\n{hidden}1 (Shadow) XW\n");
+    let r = read_ok(&(styles_and_list(&[shadow_style("Shadow")], &["Shadow"]) + &layer(&styled)));
+    let a = art(&r.doc);
+    let [envelope] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(envelope.kind, NodeKind::Envelope { .. }), "{envelope:#?}");
+    assert_eq!(envelope.extras().graphic_style, Some(1));
+    let kept: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, n.extras().graphic_style)).collect();
+    assert_eq!(kept, [(envelope.id, Some(1))]);
+}
+
+/// An object in the contents of an envelope of type is linked to its graphic style, as one in the
+/// contents of an envelope without type is.
+#[test]
+fn an_object_beside_the_type_in_an_envelope_keeps_its_graphic_style() {
+    let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Blue"]);
+    let rect = rect_path(40.0, 20.0, 160.0, 80.0);
+    let content = format!("0 Ae\nu\n{RED}{rect}f\nU\n{rect}f\n1 (Blue) XW\n{}", slot_object(3));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &content, 2, &envelope_content());
+    let r = read_ok(&(styles + &layer(&own)));
+    let [envelope] = r.warped_type.envelopes.as_slice() else { panic!("{:?}", r.warnings) };
+    let mut linked = vec![];
+    envelope.inner.iter().for_each(|n| n.walk(&mut |n| linked.extend(n.extras().graphic_style)));
+    assert_eq!(linked, [1], "{:#?}", envelope.inner);
+}
+
+/// The drawn art kept for a live envelope follows a color that takes a free name, as the envelope's
+/// contents do.
+#[test]
+fn the_drawn_art_of_a_live_envelope_follows_a_numbered_color() {
+    let gradient = "%AI5_BeginGradient: (Brand)\n(Brand) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Brand) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let colored = format!("0 1 1 0 (Brand) 0 x\n{}f\n", rect_path(40.0, 20.0, 160.0, 80.0));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &colored, 2, &colored);
+    let r = read_ok(&format!("{gradient}{palette}{}", layer(&own)));
+    let links = |n: &Node| {
+        let mut links = vec![];
+        n.walk(&mut |n| {
+            if let Paint::Solid { swatch: Some(name), .. } = fill(n) {
+                links.push(name);
+            }
+        });
+        links
+    };
+    let a = art(&r.doc);
+    let [envelope] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(envelope.kind, NodeKind::Envelope { .. }), "{envelope:#?}");
+    assert_eq!(links(envelope), ["Brand 2"]);
+    let [(id, drawn)] = r.envelopes_drawn.as_slice() else { panic!("{:#?}", r.envelopes_drawn) };
+    assert_eq!((*id, links(drawn)), (envelope.id, vec!["Brand 2".to_string()]));
+}
+
+/// An envelope of type on `%_` lines after its drawn look takes its style across its text slot and
+/// the plugin's `XP`: its drawn art has the style's effect and waits for the type, and the look goes.
+/// Under a style the file doesn't hold, the look stays in place of the drawn art, with the note. Either
+/// way the type stays, hidden, before the art that is drawn once. So it does with an opacity mask, whose
+/// art is read between the `XP` and the style: the look has the mask when it stays.
+#[test]
+fn an_envelope_of_type_takes_a_style_of_effects_on_its_drawn_art() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let drawn = envelope_content();
+    let content = format!("{drawn}{}", slot_object(3));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &content, 2, &drawn);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let mask_art = commented(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 200.0, 100.0)));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let cases = ["", mask.as_str()].into_iter().flat_map(|mask| [(mask, "Shadow", vec!["stylize.dropShadow"]), (mask, "Missing", vec![])]);
+    for (mask, style, effects) in cases {
+        let look = format!("0 Ae\nu\n{drawn}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n");
+        let r = read_ok(&(styles.clone() + &layer(&format!("{look}{hidden}{mask}1 ({style}) XW\n"))));
+        let a = art(&r.doc);
+        let [slot, shown] = a.as_slice() else { panic!("{style}: {a:#?}") };
+        assert_eq!((slot_of(slot.name.as_deref()), slot.visible), (Some(Some(3)), false), "{style}");
+        assert_eq!(shown.extras().mask.is_some(), !mask.is_empty(), "{style}");
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects, "{style}");
+        assert_eq!((shown.opacity, shown.blend, shown.visible), (0.6, BlendMode::Multiply, true), "{style}");
+        let mut paths = 0;
+        shown.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, 1, "{style}: {shown:#?}");
+        let waits = usize::from(!effects.is_empty());
+        assert_eq!(r.warped_type.envelope_count(), waits, "{style}");
+        assert_eq!(r.warnings.iter().filter(|w| *w == super::envelope::TYPE_DRAWN).count(), 1 - waits, "{style}: {:?}", r.warnings);
+    }
+}
+
+/// `own` on `%_` lines after the drawn look `look`, with the art style `name`.
+fn styled_after_look(look: &str, own: &str, name: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n{}1 ({name}) XW\n", hidden_once(own))
+}
+
+/// How many paths `n` holds.
+fn paths_in(n: &Node) -> usize {
+    let mut paths = 0;
+    n.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    paths
+}
+
+/// A blend with a style that isn't read as a live one comes in once: as its drawn steps with the style's
+/// effect, or as its drawn look where the steps aren't a group, or can't be told from its own art, or
+/// where the file doesn't hold the style. The object right before it stays. The same blend without a
+/// style comes in as many objects as the file draws of it.
+#[test]
+fn a_styled_blend_that_does_not_read_comes_in_once() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let at = blend.find("\nu\n").expect("the drawn steps") + 1;
+    let end = blend.find("U\n9 () XW\n0 Ae\n").expect("their end") + 2;
+    let one_path = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
+    let no_steps = format!("{}{}", &blend[..at], &blend[end..]);
+    // What the blend is written as, whether its steps take the style, and how many objects it is
+    // without one.
+    let cases = [
+        ("a record that isn't one", blend.replace("%44434241", "%00434241"), true, 1),
+        ("a record too long", blend.replace(" 1 0 92 XP", " 1 0 5000 XP"), true, 2),
+        ("no part named", parts.iter().fold(blend.clone(), |b, p| b.replace(p.as_str(), "")), true, 2),
+        ("no art of its own", blend[at..].to_string(), false, 1),
+        ("one path as its steps", format!("{}{one_path}{}", &blend[..at], &blend[end..]), false, 1),
+        ("no steps", no_steps.clone(), false, 1),
+        ("no steps and no part named", parts.iter().fold(no_steps, |b, p| b.replace(p.as_str(), "")), false, 1),
+    ];
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let before = format!("u\n{}U\n", square(150.0, 0.0, 10.0, [0.0, 1.0, 0.0], false));
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    for (what, own, takes, plain) in &cases {
+        for name in ["Shadow", "Missing"] {
+            let r = read_ok(&(styles.clone() + &layer(&format!("{before}{}", styled_after_look(&look, own, name)))));
+            let a = art(&r.doc);
+            let [first, shown] = a.as_slice() else { panic!("{what}, {name}: {a:#?}") };
+            let green = first.children().and_then(|c| c.first()).map(|n| fill(n));
+            assert_eq!(green.and_then(|p| p.color()), Some(Color::rgb(0.0, 1.0, 0.0)), "{what}, {name}");
+            let effects: Vec<&str> = shown.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            let styled = *takes && name == "Shadow";
+            assert_eq!((effects, paths_in(shown)), if styled { (vec!["stylize.dropShadow"], 5) } else { (vec![], 1) }, "{what}, {name}");
+            assert_eq!((shown.opacity, shown.blend, shown.visible), (0.6, BlendMode::Multiply, true), "{what}, {name}");
+            // The look is as wide as all the steps; one of them alone is 20 points wide.
+            assert_eq!(shown.geometric_bounds().map(|b| b.width().round()), Some(120.0), "{what}, {name}");
+            assert_eq!(r.warnings.iter().filter(|w| *w == super::blend::DRAWN).count(), 1, "{what}, {name}: {:?}", r.warnings);
+        }
+        let r = read_ok(&layer(&format!("{before}{own}")));
+        assert_eq!(art(&r.doc).len(), 1 + plain, "{what}: {:#?}", art(&r.doc));
+    }
+}
+
+/// The drawn look that stays for a styled blend keeps its own paint when the blend's steps are one path
+/// and the style has a fill, and stays hidden when it is all that says the blend is hidden: the group
+/// of its key objects shows.
+#[test]
+fn the_look_of_a_styled_blend_that_does_not_read_keeps_its_paint_and_stays_hidden() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let at = blend.find("\nu\n").expect("the drawn steps") + 1;
+    let end = blend.find("U\n9 () XW\n0 Ae\n").expect("their end") + 2;
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let one_path = format!("{}{}{}", &blend[..at], square(0.0, 40.0, 20.0, [0.0, 1.0, 0.0], false), &blend[end..]);
+    let too_long = one_path.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    for own in [one_path, too_long] {
+        let a = art(&read_ok(&(ART_STYLES.to_string() + &layer(&styled_after_look(&look, &own, "Blue")))).doc);
+        let [shown] = a.as_slice() else { panic!("{a:#?}") };
+        let Some([path]) = shown.children().map(Vec::as_slice) else { panic!("{shown:#?}") };
+        assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)), "{shown:#?}");
+    }
+    let no_steps = format!("{}{}", &blend[..at], &blend[end..]);
+    let unnamed = parts.iter().fold(no_steps.clone(), |b, p| b.replace(p.as_str(), ""));
+    for own in [no_steps, unnamed] {
+        let body = styled_after_look(&look, &own, "Shadow").replacen("u\n", "1 Xw\nu\n0 Xw\n", 1).replacen("6 () XW\n", "6 () XW\n0 Xw\n", 1);
+        let a = art(&read_ok(&layer(&body)).doc);
+        let [hidden] = a.as_slice() else { panic!("{a:#?}") };
+        assert_eq!((hidden.visible, paths_in(hidden)), (false, 1), "{hidden:#?}");
+    }
+}
+
+/// In art that is all on `%_` lines (an opacity mask's), a styled blend that doesn't read comes in once
+/// where its own art is known. Where no part is named nothing tells its look from its own art, and
+/// all three stay.
+#[test]
+fn a_styled_blend_that_does_not_read_in_a_mask_comes_in_once_when_its_art_is_known() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let too_long = blend.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    let unnamed = parts.iter().fold(blend, |b, p| b.replace(p.as_str(), ""));
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let beside = square(150.0, 0.0, 10.0, [0.0, 1.0, 0.0], false);
+    for (own, objects) in [(too_long, 1), (unnamed, 3)] {
+        let mask_art = hidden_once(&format!("u\n{beside}{}U\n", styled_after_look(&look, &own, "Shadow")));
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let r = read_ok(&(styles.clone() + &layer(&format!("{RED}{}f\n{mask}", rect_path(0.0, 0.0, 80.0, 80.0)))));
+        let m = art(&r.doc)[0].extras().mask.clone().expect("a mask");
+        let Some([_, blend @ ..]) = m.art.children().map(Vec::as_slice) else { panic!("{:#?}", m.art) };
+        assert_eq!(blend.len(), objects, "{blend:#?}");
+        let effects: usize = blend.iter().map(|n| n.appearance.effects.len()).sum();
+        assert_eq!(effects, usize::from(objects == 1), "{blend:#?}");
+    }
+}
+
+/// A brush's art with a styled blend that doesn't read holds the blend once, and the brush is kept.
+#[test]
+fn a_styled_blend_that_does_not_read_in_a_brushs_art_comes_in_once() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let too_long = blend.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let art = styled_after_look(&look, &too_long, "Missing");
+    let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{art}%AI8_EndBrushPattern\n");
+    let r = read_ok(&format!("{section}{}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+    let lib = vectorcraft_brush::library(&r.doc);
+    let spray = lib.iter().find(|b| b.name == "Spray").unwrap_or_else(|| panic!("{:?}", r.warnings));
+    assert!(matches!(spray.kind, vectorcraft_brush::BrushKind::Scatter(_)), "{:?}", spray.kind);
+    assert_eq!(spray.art().iter().map(|n| paths_in(n)).sum::<usize>(), 1, "{:#?}", spray.art());
+}
+
+/// An envelope whose drawn art is one path, not a group, keeps its drawn look under a style without
+/// fills and strokes: they would take the place of the path's own.
+#[test]
+fn a_styled_envelope_drawn_as_one_path_keeps_its_look() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let apart = format!("{RED}{}f\n", rect_path(30.0, 10.0, 170.0, 90.0));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &apart);
+    let own = own.replace(&format!("\nu\n{apart}U\n"), &format!("\n{apart}"));
+    assert!(!own.contains("\nu\n"), "{own}");
+    let r = read_ok(&(styles + &layer(&styled_after_look(&apart, &own, "Shadow"))));
+    let a = art(&r.doc);
+    let [shown] = a.as_slice() else { panic!("{a:#?}") };
+    let Some([path]) = shown.children().map(Vec::as_slice) else { panic!("{shown:#?}") };
+    assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+    assert!(shown.appearance.effects.is_empty(), "{shown:#?}");
+}
+
+/// An envelope of type in a symbol's art, which never waits for its type, takes its style across its text
+/// slot and the plugin's `XP`: its drawn art has the effect, or its look stays when the file doesn't
+/// hold the style, and its type stays, hidden. Without a style it is its type and its drawn art.
+#[test]
+fn a_styled_envelope_of_type_in_a_symbol_comes_in_once() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let (shape, _, drawn) = flat_mesh();
+    // Its contents are being edited: their type is on the symbol's canvas, where it can be placed.
+    let own = mesh_envelope(&shape, true, &format!("{}{}", envelope_content(), slot_object(3)), &drawn);
+    let cases = [
+        (styled_after_look(&drawn, &own, "Shadow"), vec!["stylize.dropShadow"]),
+        (styled_after_look(&drawn, &own, "Missing"), vec![]),
+        (own.clone(), vec![]),
+    ];
+    for (body, effects) in cases {
+        let def = symbols(&symbol("Typed", &body, 5));
+        let placed = layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+        let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{def}{placed}"));
+        let [symbol] = r.doc.symbols.as_slice() else { panic!("{:?} {:?}", r.unread, r.warnings) };
+        let Some([slot, shown]) = symbol.art.children().map(Vec::as_slice) else { panic!("{:#?}", symbol.art) };
+        assert_eq!((slot_of(slot.name.as_deref()), slot.visible), (Some(Some(3)), false), "{effects:?}");
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects);
+        assert_eq!((shown.visible, paths_in(shown)), (true, 1), "{effects:?}");
+        assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{:?}", r.warnings);
+    }
+}
+
+/// A styled envelope past the number that may wait for their drawn art stays its drawn art and still takes
+/// its style, across its text slot when it holds type. The one before it, the last that waits, is as
+/// it was, and so is one without a style.
+#[test]
+fn a_styled_envelope_past_those_that_wait_comes_in_once() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let (shape, _, drawn) = flat_mesh();
+    // The members of the envelope's drawn art don't take the transparency that its look ends with.
+    let members = format!("0 1 0 0 0 Xy\n{drawn}");
+    let envelope = |content: &str| envelope_of(&shape, ENVELOPE_KEYS, content, 2, &members);
+    // A dictionary with neither drawn art nor `XP` after it goes on waiting.
+    let own = envelope(&envelope_content());
+    let waiting = &own[..own.find("\nu\n").expect("the drawn art") + 1];
+    let most = super::envelope::MAX_PENDING;
+    for typed in [false, true] {
+        let own = envelope(&(envelope_content() + &if typed { slot_object(3) } else { String::new() }));
+        for before in [most - 1, most] {
+            let read = |body: &str| read_ok(&(styles.clone() + &layer(&(waiting.repeat(before) + body))));
+            let r = read(&styled_after_look(&drawn, &own, "Shadow"));
+            let a = art(&r.doc);
+            let [slots @ .., shown] = a.as_slice() else { panic!("typed: {typed}, {before} before: {a:#?}") };
+            assert_eq!(slots.iter().filter(|n| slot_of(n.name.as_deref()) == Some(Some(3))).count(), usize::from(typed), "{before} before");
+            assert_eq!(slots.len(), usize::from(typed), "typed: {typed}, {before} before: {a:#?}");
+            assert_eq!(shown.appearance.effects.len(), 1, "typed: {typed}, {before} before: {shown:#?}");
+            assert_eq!(matches!(shown.kind, NodeKind::Envelope { .. }), !typed && before < most, "{shown:#?}");
+            assert_eq!(r.warped_type.envelope_count(), usize::from(typed && before < most), "{before} before");
+            let plain = art(&read(&own).doc);
+            assert_eq!(plain.len(), 1 + usize::from(typed), "typed: {typed}, {before} before: {plain:#?}");
+        }
+    }
+}
+
 /// A group's opacity follows its end, after the objects in it are read with their art style: at 0% the
 /// areas they leave out of the comparison with the page, each by its object's id in the document, are
 /// those of objects that draw nothing, and so is a linked image's placeholder there.
@@ -15174,6 +16759,31 @@ fn objects_in_a_group_at_0_percent_opacity_draw_nothing() {
         assert!(ids.iter().all(|id| r.doc.node(*id).is_some()), "{opacity}: {ids:?}");
         let undrawn = undrawn(&r.doc);
         assert_eq!(ids.iter().filter(|id| !undrawn.contains(id)).count(), drawn, "{opacity}");
+    }
+}
+
+/// An envelope of type whose style isn't read doesn't wait for its type, also when its opacity mask,
+/// read before the style, holds an envelope of type that does.
+#[test]
+fn an_envelope_of_type_without_its_style_does_not_wait_beside_one_in_its_mask() {
+    // GUARDS: the envelope waited without its drawn art, since the one in the mask was the last to wait.
+    let drawn = envelope_content();
+    let hidden = |story: u32| -> String {
+        let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &format!("{drawn}{}", slot_object(story)), 2, &drawn);
+        own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect()
+    };
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", hidden(4));
+    let look = format!("0 Ae\nu\n{drawn}U\n6 () XW\n");
+    // A style the file doesn't hold, and one that a group takes and an envelope doesn't.
+    for style in ["Missing", "PF"] {
+        let r = read_ok(&(pathfinder_styles(0, 0.5) + &layer(&format!("{look}{}{mask}1 ({style}) XW\n", hidden(3)))));
+        let mut waiting = vec![];
+        for envelope in &r.warped_type.envelopes {
+            envelope.inner.iter().for_each(|n| n.walk(&mut |n| waiting.extend(slot_of(n.name.as_deref()).flatten())));
+        }
+        assert_eq!(waiting, [4], "{style}: {:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{style}: {:?}", r.warnings);
+        assert!(art(&r.doc).iter().all(|n| n.appearance.effects.is_empty()), "{style}: {:#?}", art(&r.doc));
     }
 }
 
@@ -15877,6 +17487,30 @@ fn centered_widths_in_a_brushs_art_stay_the_drawn_outline() {
     assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
 }
 
+/// A path with a Warp on its fill, shown or hidden, stays its drawn look in a brush's art, an outline
+/// the brush can bend, though the same path on the page comes in live.
+#[test]
+fn a_warped_path_in_a_brushs_art_stays_the_drawn_outline() {
+    // GUARDS: a live Warp in an Art brush's art leaves the brush unable to bend it.
+    let own = "%_0 1 1 0 1 0 0 Xa\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_20 30 L\n%_f\n";
+    let warped = format!("0 A\nu\n{}\nU\n{own}1 (Warped) XW\n", warped_rect_look());
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n{warped}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let shown = warped_style(40.0, WarpOn::Fill);
+    let filter = "(Adobe Deform) 0 0 /Filter ,\n";
+    let hidden = shown.replace(&format!("{filter}1 /Visible"), &format!("{filter}0 /Visible"));
+    assert_ne!(shown, hidden);
+    for (style, visible) in [(shown, true), (hidden, false)] {
+        let r = read_ok(&format!("{style}{brush}{}", layer(&warped)));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        let warps = |e: &vectorcraft_doc::Effect| e.id == "warp.arc" && e.visible == visible;
+        assert!(object.appearance.items.iter().any(|i| i.effects().iter().any(warps)), "{object:#?}");
+        let lib = vectorcraft_brush::library(&r.doc);
+        let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+        assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+    }
+}
+
 /// Only a Stroke Style filter's widths written as one centered array are held to the drawn look, and
 /// come in as it where it draws something else.
 /// A Stroke Offset stroke and widths written for each side, as VectorCraft saves them, stay live.
@@ -16511,7 +18145,7 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
 }
 
 /// Zig Zag's keys for ridges of 3 pt with corner points, one ridge in each segment.
-const ONE_RIDGE: &str = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+const RIDGE_SETTINGS: &str = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
 
 /// An open path through `points`, filled with `color` without closing it.
 fn open_path(color: &str, points: &[[f64; 2]]) -> String {
@@ -16556,12 +18190,12 @@ fn a_group_with_zig_zag_comes_in_as_itself_where_its_look_has_that_outline() {
     let member = format!("u\n{}U\n", styled_with("Own", &blue_once, &open_path("", &line(50.0))));
     let blue_twice = open_path(BLUE, &twice.map(|[x, y]| [x, y + 30.0]));
 
-    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let zig = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let own = |name: &str, keys: &str| {
         let own = distort_styles(name, keys, BLUE_FILL).replace("(Bent)", "(Own)");
         zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "")
     };
-    let zig_own = own("Adobe Zigzag", ONE_RIDGE);
+    let zig_own = own("Adobe Zigzag", RIDGE_SETTINGS);
     let read = |styles: &str, look: &str, object: &str| read_ok(&format!("{GRADIENT_G}{styles}{}", layer(&styled_shown("Bent", look, object))));
     let zig_zags = |n: &Node| n.appearance.effects.iter().filter(|e| e.id == "distort.zigZag").count();
 
@@ -16617,7 +18251,7 @@ fn a_group_with_a_hidden_zig_zag_or_pucker_bloat_comes_in_as_itself() {
     // look, as though the effect that draws nothing had to match it.
     let (red, blue) = (open_path(RED, &[[20.0, 20.0], [60.0, 20.0]]), open_path("0 0 1 0 0 0 1 Xa\n", &[[20.0, 50.0], [60.0, 50.0]]));
     for (name, keys, id) in
-        [("Adobe Zigzag", ONE_RIDGE, "distort.zigZag"), ("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n", "distort.puckerBloat")]
+        [("Adobe Zigzag", RIDGE_SETTINGS, "distort.zigZag"), ("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n", "distort.puckerBloat")]
     {
         let shown = distort_styles(name, keys, None);
         let styles = shown.replacen("1 0 /Filter ,\n1 /Visible ,", "1 0 /Filter ,\n0 /Visible ,", 1);
@@ -16639,7 +18273,7 @@ fn a_copy_in_a_zig_zag_groups_look_is_not_compared() {
     let source = open_path(RED, &[[20.0, 20.0], [60.0, 20.0]]);
     let copy: String = source.lines().map(|l| format!("%_{l}\n")).collect();
     let look = format!("{copy}{}", open_path(RED, &[[20.0, 23.0], [40.0, 17.0], [60.0, 23.0]]));
-    let styles = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let styles = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let r = read_ok(&format!("{styles}{}", layer(&styled_shown("Bent", &look, &format!("u\n{source}U\n")))));
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
     let a = art(&r.doc);
@@ -16653,7 +18287,7 @@ fn a_gradient_under_a_hidden_zig_zag_is_the_objects_own() {
     // GUARDS: a hidden Zig Zag, which draws nothing, took the gradient from the drawn look as a
     // shown one does, in place of the object's own.
     let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
-    let shown = distort_styles("Adobe Zigzag", ONE_RIDGE, gradient);
+    let shown = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, gradient);
     let styles = shown.replacen("1 0 /Filter ,\n1 /Visible ,", "1 0 /Filter ,\n0 /Visible ,", 1);
     assert_ne!(styles, shown);
     // The same line filled with `G` from (`x`, 20), 40 pt to the right.
@@ -16675,7 +18309,7 @@ fn a_member_kept_as_its_drawn_look_in_a_live_group_is_noted() {
     const BLUE: &str = "0 0 1 0 0 0 1 Xa\n";
     // The member has a Roughen, which isn't read; its look is the line itself.
     let member = styled_with("Own", &open_path(BLUE, &[[20.0, 50.0], [60.0, 50.0]]), &open_path("", &[[20.0, 50.0], [60.0, 50.0]]));
-    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let zig = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let own = distort_styles("Adobe Roughen", "", BLUE_FILL).replace("(Bent)", "(Own)");
     let styles = zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "");
     let look = open_path(BLUE, &[[20.0, 53.0], [40.0, 47.0], [60.0, 53.0]]);
@@ -16692,7 +18326,7 @@ fn zig_zag_in_a_large_canvas_file_is_checked_at_the_documents_scale() {
     // so an object with it always came in as its drawn look.
     let look = open_path("0 0 1 0 0 0 1 Xa\n", &[[20.0, 23.0], [40.0, 17.0], [60.0, 23.0]]);
     let object = styled_shown("Bent", &look, &open_path("", &[[20.0, 20.0], [60.0, 20.0]]));
-    let file = stream(&format!("{}{}", distort_styles("Adobe Zigzag", ONE_RIDGE, BLUE_FILL), layer(&object)));
+    let file = stream(&format!("{}{}", distort_styles("Adobe Zigzag", RIDGE_SETTINGS, BLUE_FILL), layer(&object)));
     let large = file.replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
     for (file, size) in [(&file, 3.0), (&large, 30.0)] {
         let r = read(file.as_bytes()).unwrap();
@@ -17704,6 +19338,80 @@ fn an_envelope_s_contents_being_edited_are_not_read_as_art() {
     let a = art(&doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     assert_eq!(fill(&a[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+}
+
+/// Lifted type masks leave with an envelope's hidden group, and the surrounding clipping path still clips its drawn art.
+#[test]
+fn an_envelopes_hidden_group_takes_its_lifted_type_masks() {
+    let square = masked(20.0);
+    let path = format!("{}h W n\n", rect_path(0.0, 0.0, 40.0, 40.0));
+    let hidden =
+        on_hidden_lines(&format!("*w\n{}{}{square}*W\n/ArtDictionary :\n1 /Int (AIDeformStyle) ,\n;\n", wrapped_area("4"), wrapped_area("7"),));
+    let r = legacy_read(&format!("q\n{path}{hidden}{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{clip:?}");
+    let [drawn] = clipped else { panic!("{clipped:?}") };
+    assert!(matches!(drawn.kind, NodeKind::Path { clipping: false, .. }), "{drawn:?}");
+    // Later area type doesn't flow around the group that left, so it clips what is around its wraparound text.
+    let r = legacy_read(&format!("q\n{hidden}{square}*w\n{}{square}*W\nQ\n", wrapped_area("7")));
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)), "{clip:?}");
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+}
+
+/// A perspective object's editing copy leaves with its lifted masks and its wrap objects. Later area type clips what is
+/// around its wraparound text, but its own objects alone, with a warning, after a wrap object that stays: before the copy
+/// or in the drawn art.
+#[test]
+fn a_perspective_editing_copy_takes_its_lifted_type_masks() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let edit = on_hidden_lines(&format!(
+        "*w\n{}{}{square}*W\n/ArtDictionary :\n1 /Int (PerspectivePluginGroup_EditingOriginalArt) ,\n;\n",
+        point_type("4 Tr", "Painted mask"),
+        point_type("7 Tr", "Mask"),
+    ));
+    let drawn = |art: &str| format!("u\n{art}U\n(Adobe Perspective Plugin Group) 1 0 0 XP\n");
+    let path = format!("{}h W n\n", rect_path(0.0, 0.0, 80.0, 80.0));
+    let wrap = format!("{square}{}", wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]));
+    for (earlier, drawn) in [(wrap.as_str(), drawn(&square)), ("", drawn(&wrap))] {
+        let r = legacy_read(&format!("q\n{path}{earlier}{edit}{drawn}*w\n{area}{square}*W\nQ\n"));
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{clip:?}");
+        assert_eq!(texts_in(&a[0]).len(), 1, "{a:?}");
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    }
+    let r = legacy_read(&format!("q\n{edit}{}*w\n{area}{square}*W\nQ\n", drawn(&square)));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)), "{clip:?}");
+    assert_eq!((texts_in(&a[0]).len(), clipped.len()), (1, 2), "{a:?}");
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+}
+
+/// Area type used as a mask clips what is around its wraparound text after a blend's own art or a styled object with a wrap
+/// object in it, on `%_` lines, left the container, or stays hidden while the blend waits for its type.
+#[test]
+fn wrap_objects_that_leave_with_their_group_keep_no_later_type_from_clipping() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let key = "%_(B) /String (ShapeBlendPathID) ,\n";
+    let blend = blend.replacen(key, &format!("{key}%_3 /Real (AI11TextWrapOffset) ,\n"), 1);
+    let typed = blend.replacen(&self::square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &commented(&slot_object(0)), 1);
+    let styled = format!("0 Ae\nu\n{square}U\n9 () XW\n{}1 (Gone style) XW\n", on_hidden_lines(&format!("u\n*w\n{square}*W\nU\n")));
+    for (what, earlier, waits) in [("blend", &blend, false), ("blend of type", &typed, true), ("styled group", &styled, false)] {
+        assert!(earlier.contains("AI11TextWrapOffset") || earlier.contains("%_*W"), "{what}: {earlier}");
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\nQ\n"));
+        assert_eq!(!r.typed_blends.is_empty(), waits, "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)), "{what}: {clip:?}");
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{what}: {:?}", r.warnings);
+    }
 }
 
 /// `art` on `%_` lines.
@@ -18742,6 +20450,121 @@ fn pages_that_repeat_an_artboard_are_held_once() {
     assert_eq!(r.warped_type.pages, [Rect::new(0.0, 0.0, 200.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0)]);
 }
 
+/// A save keeps a check and a comparison with every page it is on for each envelope and image with a
+/// Warp or Transforms: shown type that they leave no comparison for doesn't open live, while hidden
+/// type, which no page shows, does. Past as many of them as the reader checks, no type opens live.
+#[test]
+fn a_save_keeps_the_page_comparisons_of_envelopes_and_images() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(2);
+    let boxes = || (0..9).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let opens = |save: &mut WarpedTypeSave, i: usize| {
+        let text = doc.node(looks[i].slot).unwrap();
+        (text.visible, save.opens_live(&doc, text, &looks[i].look, text.visible))
+    };
+    let mut few = WarpedTypeSave::new(boxes(), &[None], &[]);
+    assert_eq!(opens(&mut few, 1), (true, true));
+    let mut many = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 1], &[]);
+    assert_eq!(opens(&mut many, 1), (true, false));
+    assert_eq!(opens(&mut many, 0), (false, true));
+    many.written();
+    assert_eq!(opens(&mut many, 0), (false, false), "its one check is taken");
+    let off = Some(Rect::new(500.0, 500.0, 510.0, 510.0));
+    let mut elsewhere = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED - 1], &[]);
+    assert_eq!(opens(&mut elsewhere, 1), (true, true));
+    // Art is compared 2 points past its box on each side: one beside the pages is on them within that.
+    for (y, compared) in [(100.5, true), (103.0, false)] {
+        let beside = Some(Rect::new(20.0, y, 120.0, y + 10.0));
+        let mut save = WarpedTypeSave::new(boxes(), &[beside; MAX_CHECKED - 1], &[]);
+        assert_eq!(opens(&mut save, 1), (true, !compared), "at {y}");
+    }
+    let mut full = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED], &[]);
+    assert_eq!(opens(&mut full, 0), (false, false));
+}
+
+/// A save keeps a check for each path with a Warp from the type, and compares the paths within the
+/// comparisons with pages that envelopes and images leave: shown paths that they leave none for don't
+/// open live, while hidden ones do. A path compared and not written takes nothing.
+#[test]
+fn a_save_keeps_the_checks_of_warped_paths_from_type() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+    let (doc, looks) = warped_type_doc(2);
+    let type_opens = |save: &mut WarpedTypeSave| save.opens_live(&doc, doc.node(looks[0].slot).unwrap(), &looks[0].look, false);
+    let boxes = || (0..10).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let mut appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0, "version": WARP_NET}), visible: true });
+    let square = kurbo::Shape::to_path(&Rect::new(20.0, 20.0, 80.0, 70.0), 0.1);
+    let path = Node::path(NodeId(900), craft_geom::PathData::from_bezpath(&square), appearance);
+    let mut look = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+    look.id = NodeId(901);
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None; MAX_CHECKED]);
+    assert!(!type_opens(&mut save), "every check is a path's");
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None; MAX_CHECKED - 1]);
+    assert!(type_opens(&mut save), "one check is left");
+    // 2,040 of the 2,048 comparisons are an envelope's or image's: a path on ten pages has too few.
+    let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 52], &[None]);
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    save.path_written();
+    assert!(save.path_opens_live(&doc, &path, &look, false), "a hidden path is compared with no page");
+    // Room for one path on ten pages: compared again until one is written.
+    let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 53], &[None]);
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    let before = save.path_written();
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    // The path isn't in the file after all: the next one has its room.
+    save.path_taken_back(before);
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    // The comparisons of envelopes on eight pages away from the path's ten count too: 2,040 of them
+    // leave too few, 2,032 leave enough.
+    let away = || (0..8).map(|i| Rect::new(1000.0, 0.0, 1200.0 + 10.0 * f64::from(i), 100.0));
+    for (envelopes, live) in [(MAX_CHECKED - 1, false), (MAX_CHECKED - 2, true)] {
+        let there = vec![Some(Rect::new(1010.0, 10.0, 1090.0, 90.0)); envelopes];
+        let mut save = WarpedTypeSave::new(boxes().chain(away()), &there, &[Some(Rect::new(0.0, 0.0, 100.0, 90.0))]);
+        assert_eq!(save.path_opens_live(&doc, &path, &look, true), live, "{envelopes} envelopes");
+    }
+    // The path without its Warp is not its look.
+    let mut flat = path.clone();
+    flat.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None]);
+    assert!(!save.path_opens_live(&doc, &path, &flat, false));
+}
+
+/// A save makes no more comparisons with pages than the reader, counting those made for paths and type
+/// that aren't written after them. Type that no page shows needs none.
+#[test]
+fn a_save_makes_no_more_page_comparisons_than_the_reader() {
+    use super::envelope::{MAX_PAGE_COMPARISONS, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(2);
+    let count = 40;
+    let boxes = (0..count).map(|i| Rect::new(0.0, 0.0, 2000.0 + i as f64, 1000.0));
+    let mut save = WarpedTypeSave::new(boxes, &[], &[]);
+    let mut opens = |i: usize| {
+        let text = doc.node(looks[i].slot).unwrap();
+        save.opens_live(&doc, text, &looks[i].look, text.visible)
+    };
+    let within = (0..=MAX_PAGE_COMPARISONS / count).take_while(|_| opens(1)).count();
+    assert_eq!(within, MAX_PAGE_COMPARISONS / count);
+    assert!(!opens(1), "shown type");
+    assert!(opens(0), "hidden type");
+}
+
+/// A save draws at most as many objects of type to compare them as the reader checks, whatever comes
+/// of each. Type under a Warp whose look paints nothing stays type, as on opening.
+#[test]
+fn a_save_compares_no_more_type_than_the_reader() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(1);
+    let mut blank = doc.node(looks[0].slot).unwrap().clone();
+    let NodeKind::Text(t) = &mut blank.kind else { panic!("type") };
+    t.runs[0].style.fill = Paint::None;
+    let nothing = Node::group(looks[0].look.id, vec![]);
+    let mut save = WarpedTypeSave::new([], &[], &[]);
+    let live = (0..=MAX_CHECKED).filter(|_| save.opens_live(&doc, &blank, &nothing, true)).count();
+    assert_eq!(live, MAX_CHECKED);
+}
+
 /// Type whose Warp is hidden draws no warp, so it stays type even with no check left.
 #[test]
 fn type_with_a_hidden_warp_stays_type() {
@@ -18767,6 +20590,45 @@ fn warped_type_in_a_thread_stays_type() {
     assert!(matches!(doc.node(second).unwrap().kind, NodeKind::Text(_)));
 }
 
+/// `look` with a red square of `side` points at (2, 98 - `side`), which its type doesn't draw. On
+/// [`MARKED_PAGE`], drawn at 4 pixels a point, a square of half a point has no pixel whose neighbors
+/// all differ, and one of a point has 4 of 12,800: more than a quarter of what the page check allows
+/// of them, less than half.
+fn marked_look(look: &Node, side: f64) -> Node {
+    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.0 + side, 2.0 + side))));
+    let mark = art(&mark.doc)[0].clone();
+    let mut look = look.clone();
+    look.visible = true;
+    Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(look), mark])
+}
+
+/// A page that shows the square of [`marked_look`] and little of the second type object of
+/// [`warped_type_doc`].
+const MARKED_PAGE: Rect = Rect::new(0.0, 80.0, 40.0, 100.0);
+
+/// Type under a Warp on a page with an envelope opens live after the envelope spent all it may of the
+/// page's share exactly when the save kept it as type beside the envelope: with up to a quarter of
+/// what the page check allows. Without an envelope it has half.
+#[test]
+fn a_save_keeps_the_type_that_the_reader_keeps_beside_an_envelope() {
+    use super::envelope::{Spent, WarpedLook, WarpedType, WarpedTypeSave};
+    use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
+    let (doc, looks) = warped_type_doc(2);
+    let text = doc.node(looks[1].slot).unwrap();
+    for (side, envelope, live) in [(0.5, true, true), (1.0, true, false), (1.0, false, true)] {
+        let look = marked_look(&looks[1].look, side);
+        let others: &[Option<Rect>] = if envelope { &[None] } else { &[] };
+        let mut save = WarpedTypeSave::new([MARKED_PAGE], others, &[]);
+        assert_eq!(save.opens_live(&doc, text, &look, true), live, "saved: {side} {envelope}");
+        let spent = if envelope { vec![(MARKED_PAGE, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0)] } else { vec![] };
+        let looks = vec![WarpedLook { slot: text.id, look, left_out: None }];
+        let spent = Spent { pages: spent, ..Default::default() };
+        let warped = WarpedType { looks, checks: 1, spent, pages: vec![MARKED_PAGE], ..Default::default() };
+        let replaced = warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![]);
+        assert_eq!(replaced, usize::from(!live), "opened: {side} {envelope}");
+    }
+}
+
 /// What is left of the page's share of the budget decides, and the page's share counts only for
 /// what the document shows.
 #[test]
@@ -18774,14 +20636,11 @@ fn warped_type_on_the_page_spends_what_is_left_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows; the first is hidden. Each look draws a little more than its object.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
-    for (i, w) in looks.iter_mut().enumerate() {
-        w.look.visible = true;
-        w.look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10 - i as u64), vec![Arc::new(w.look.clone()), mark.clone()]);
+    for w in &mut looks {
+        w.look = marked_look(&w.look, 1.0);
     }
     let copy = |w: &super::envelope::WarpedLook| super::envelope::WarpedLook { slot: w.slot, look: w.look.clone(), left_out: None };
-    let page = Rect::new(0.0, 60.0, 60.0, 100.0);
+    let page = MARKED_PAGE;
     let settle = |w: &super::envelope::WarpedLook, spent| {
         let warped = super::envelope::WarpedType { looks: vec![copy(w)], checks: 1, spent, pages: vec![page], ..Default::default() };
         warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![])
@@ -18799,11 +20658,9 @@ fn warped_type_on_a_later_page_spends_that_pages_share_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows. Its look draws a little more than it.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
     let w = looks.remove(1);
-    let look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(w.look.clone()), mark]);
-    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), Rect::new(0.0, 60.0, 60.0, 100.0));
+    let look = marked_look(&w.look, 1.0);
+    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), MARKED_PAGE);
     let settle = |spent| {
         let looks = vec![super::envelope::WarpedLook { slot: w.slot, look: look.clone(), left_out: None }];
         let warped = super::envelope::WarpedType { looks, checks: 1, spent, pages: vec![first, second], ..Default::default() };
@@ -20276,7 +22133,8 @@ fn ready_blends(s: &mut Structure, k: f64, own_size: bool) {
         eps: &mut s.placed_eps,
         elsewhere: &mut s.placed_elsewhere,
     };
-    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, steps, k, own_size, &mut s.warnings);
+    let waiting = crate::import::native::waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
+    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, waiting, steps, k, own_size, &mut s.warnings);
 }
 
 /// On a large canvas (`%AI24_LargeCanvasScale: 10`), a record's distance is at the art's written
@@ -20446,6 +22304,171 @@ fn blends_and_steps(n: &Node) -> (usize, usize) {
 const BOARD_100: &str = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
     %_/Dictionary :\n%_0 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_100 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
     %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
+
+/// Ready `s`'s blends for layers drawn `k` times as large, those of the art outside its layers too,
+/// as the import does: what [`blends_and_steps`] finds in that art, and how many notes say that a
+/// blend is its drawn steps.
+fn readied_outside_the_layers(s: &mut super::Structure, k: f64) -> ((usize, usize), usize) {
+    use crate::import::native::waiting_art;
+    ready_blends(s, k, false);
+    let found = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn).map(|n| blends_and_steps(n));
+    let found = found.fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
+    (found, s.warnings.iter().filter(|w| *w == super::blend::DRAWN).count())
+}
+
+/// A blend in the contents of an envelope of type, in a group there or not, with Edit Contents on or
+/// off, is held to the size the layers are drawn at as those in the layers are, while the envelope
+/// waits for its type: the steps the file draws, with one note, where it would make more of them,
+/// and live where it makes as many.
+#[test]
+fn a_blend_in_an_envelope_of_type_is_live_where_its_steps_stay_as_many() {
+    let straight = "%_10 50 m\n%_110 50 L\n";
+    let spaced = blend_file(straight, [Some("A"), Some("B")], &blend_record_spaced(&['A', 'B'], 2, 25.0, 3));
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let (mesh, _, drawn) = flat_mesh();
+    for (what, blend, same) in
+        [("as many steps", &spaced, true), ("more steps", &near, false), ("more steps in a group", &format!("u\n{near}U\n"), false)]
+    {
+        for (editing, k) in [(false, 1.0), (false, 10.0), (true, 1.0), (true, 10.0)] {
+            let what = format!("{what}, Edit Contents {editing}, {k} times as large");
+            let mut s = read_ok(&layer(&mesh_envelope(&mesh, editing, &format!("{}{blend}", slot_object(0)), &drawn)));
+            assert_eq!(s.warped_type.envelope_count(), 1, "{what}: {:?}", s.warnings);
+            let back = k != 1.0 && !same;
+            let want = if back { ((0, 1), 1) } else { ((1, 0), 0) };
+            assert_eq!(readied_outside_the_layers(&mut s, k), want, "{what}: {:?}", s.warnings);
+        }
+    }
+}
+
+/// Type (story 0) with the style `Warped` ([`crate::import::tests_native::warped_style`]), its drawn
+/// look a group that holds `look`.
+fn warped_type_drawn_as(look: &str) -> String {
+    format!("u\n{look}U\n9 () XW\n{}1 (Warped) XW\n", commented(&slot_object(0)))
+}
+
+/// The same holds for a blend in the saved look of type read with a Warp and for one in the drawn
+/// art that a live envelope took the place of: each takes its place in the layers only later. One
+/// note tells of them all.
+#[test]
+fn a_blend_in_art_that_can_take_its_place_in_the_layers_later_is_held_to_their_size() {
+    use crate::import::tests_native::{WarpOn, warped_style};
+    use vectorcraft_doc::NodeId;
+    /// The objects in each saved look and in each envelope's drawn art.
+    fn held(s: &super::Structure) -> Vec<Vec<NodeId>> {
+        let groups = s.warped_type.looks.iter().map(|l| &l.look).chain(s.envelopes_drawn.iter().map(|(_, n)| n));
+        groups.map(|n| n.children().into_iter().flatten().map(|c| c.id).collect()).collect()
+    }
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    for (look, drawn) in [(true, false), (false, true), (true, true)] {
+        let what = format!("in a look {look}, in drawn art {drawn}");
+        let warped = if look { warped_type_drawn_as(&near) } else { String::new() };
+        let beside = if drawn { near.as_str() } else { "" };
+        let mut s = read_ok(&format!("{}{}", warped_style(40.0, WarpOn::Object), layer(&format!("{warped}{beside}"))));
+        assert_eq!(s.warped_type.looks.len(), usize::from(look), "{what}: {:?}", s.warnings);
+        if drawn {
+            let blend = Arc::make_mut(&mut s.doc.layers[0]).children_mut().and_then(Vec::pop).expect("an object");
+            assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
+            s.envelopes_drawn.push((NodeId(u64::MAX - 1), Node::group(NodeId(u64::MAX - 2), vec![blend])));
+        }
+        let before = held(&s);
+        let blends = usize::from(look) + usize::from(drawn);
+        assert_eq!(before.iter().map(Vec::len).collect::<Vec<_>>(), vec![1; blends], "{what}");
+        assert_eq!(readied_outside_the_layers(&mut s, 1.0), ((blends, 0), 0), "{what}, as large");
+        assert_eq!(readied_outside_the_layers(&mut s, 10.0), ((0, blends), 1), "{what}, ten times as large");
+        assert_eq!(held(&s), before, "{what}: each is the same object still");
+    }
+}
+
+/// A blend in a drawn look that stays keeps its key objects, which the file writes on `%_` lines as
+/// it does the object the look is of.
+#[test]
+fn a_blend_in_a_drawn_look_keeps_its_key_objects() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let red = |hidden: bool| square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], hidden);
+    let s = read_ok(&layer(&format!("0 Ae\nu\n{}{blend}U\n9 () XW\n{}1 (Gone style) XW\n", red(false), red(true))));
+    let objects = art(&s.doc);
+    let [look] = objects.as_slice() else { panic!("the look alone: {objects:#?}") };
+    let [_, blend] = look.children().map_or(&[][..], |c| c.as_slice()) else { panic!("a square and a blend: {look:#?}") };
+    let NodeKind::Blend { children, .. } = &blend.kind else { panic!("not a blend: {blend:#?} {:?}", s.warnings) };
+    assert_eq!(children.len(), 2, "{blend:#?}");
+}
+
+/// A live blend written on `%_` lines after its drawn look, with a style that isn't there, leaves the
+/// look alone, as any other object so written does.
+#[test]
+fn a_styled_live_blend_leaves_only_its_look() {
+    let blend = hidden_once(&blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B'])));
+    let body = format!("0 Ae\nu\n{}U\n9 () XW\n{blend}", square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false));
+    let plain = read_ok(&layer(&body));
+    let objects = art(&plain.doc);
+    let [_, blend] = objects.as_slice() else { panic!("a look and a blend: {objects:#?}") };
+    assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{blend:#?} {:?}", plain.warnings);
+    let styled = read_ok(&layer(&format!("{body}1 (Gone style) XW\n")));
+    let objects = art(&styled.doc);
+    let [look] = objects.as_slice() else { panic!("the look alone: {objects:#?}") };
+    assert!(matches!(look.kind, NodeKind::Group { .. }), "{look:#?}");
+    assert_eq!(look.children().map(Vec::len), Some(1), "{look:#?}");
+}
+
+/// The editing data of a file 100 points square with `layers` and a text document of one story,
+/// "FLUX".
+fn file_with_a_story(layers: &str) -> String {
+    use crate::import::tests_native::{native_with_text, unsplit_text_document};
+    native_with_text(layers, &unsplit_text_document(&[("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0)]))
+}
+
+/// A file whose page is ten times the size of its artboard opens with the note that a blend in the
+/// contents of an envelope of type is its drawn steps, and one whose page is as large without it: with
+/// its page, and where the page can't be read. The page is larger in units of its own or by the large
+/// canvas scale the file declares.
+#[test]
+fn a_blend_in_an_envelope_of_type_is_noted_only_where_its_page_is_larger() {
+    use crate::import::tests_native;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let (mesh, _, drawn) = flat_mesh();
+    let envelope = mesh_envelope(&mesh, false, &format!("{}{near}", slot_object(0)), &drawn);
+    let small = file_with_a_story(&tests_native::layer("Art", true, &envelope));
+    let large = small.replacen("%AI5_NumLayers", "%AI24_LargeCanvasScale: 10\n%AI5_NumLayers", 1);
+    assert!(large.contains("%AI24_LargeCanvasScale: 10\n"), "{large}");
+    for (what, file, side, unit, noted) in
+        [("as large", &small, 100.0, 1.0, 0), ("in units of 10 points", &small, 1000.0, 10.0, 1), ("on a large canvas", &large, 1000.0, 1.0, 1)]
+    {
+        let data = tests_native::private(file);
+        let (_, notes, read) = crate::layered_ai(&data, Document::new(side, side), vec![], false, true, unit).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), noted, "{what}: {notes:?}");
+        let (_, notes) = crate::ai_alone_on_page(&data, (side, side), unit, crate::NameEncoding::default()).unwrap();
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), noted, "{what}, without its page: {notes:?}");
+    }
+}
+
+/// Type with a Warp that draws apart from its look comes in as the look, and a blend in the look as
+/// the steps the file draws where the page is ten times the size of the artboard, with a note, and
+/// live where the page is as large: where the layers open alone, and where the page can't be read.
+#[test]
+fn a_blend_in_the_look_of_warped_type_keeps_its_drawn_steps_on_a_larger_page() {
+    use crate::import::tests_native::{WarpOn, layer, private, warped_style};
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let art = layer("Art", true, &warped_type_drawn_as(&near));
+    let data = private(&file_with_a_story(&(warped_style(40.0, WarpOn::Object) + &art)));
+    for (unit, want) in [(1.0, ((1, 0), 0)), (10.0, ((0, 1), 1))] {
+        let side = 100.0 * unit;
+        let names = crate::NameEncoding::default();
+        let Ok(alone) = crate::ai_layers_alone(&data, &[(side, side)], unit, names, Default::default()) else {
+            panic!("a unit of {unit} points: opened with the page")
+        };
+        let on_page = crate::ai_alone_on_page(&data, (side, side), unit, names).unwrap();
+        for (how, (doc, notes)) in [("the layers alone", alone), ("without its page", on_page)] {
+            let found = doc.layers.iter().map(|l| blends_and_steps(l)).fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
+            let noted = notes.iter().filter(|n| *n == super::blend::DRAWN).count();
+            assert_eq!((found, noted), want, "{how}, a unit of {unit} points: {notes:?}");
+        }
+    }
+}
 
 /// A blend in a symbol's definition is live where it makes as many steps at the scale the symbols are
 /// drawn at, and otherwise the steps the file draws. Read at the size the file writes it at, it is
@@ -22753,10 +24776,11 @@ fn a_compound_path_with_an_art_brush_comes_in_brushed() {
     assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
 }
 
-/// An Art brush draws only art of paths, compound paths and groups in solid fills: not an image, a
-/// mask, an effect, a gradient or pattern, a stroke, or art with no length along the path.
+/// An Art brush draws only art of paths, compound paths and groups in solid colors: not an image, a
+/// mask, an effect, a gradient or pattern, a stroke of a group or with a brush, or art with no length
+/// along the path.
 #[test]
-fn an_art_brush_bends_only_paths_in_solid_fills() {
+fn an_art_brush_bends_only_paths_in_solid_colors() {
     use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
     use vectorcraft_doc::{Effect, ImageObject, NodeId, OpacityMask};
     let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
@@ -22787,20 +24811,26 @@ fn an_art_brush_bends_only_paths_in_solid_fills() {
             }),
         ),
         ("a gradient", with(&|n| n.appearance.set_fill(Paint::Gradient(Box::new(gradient.clone()))))),
-        ("a stroke", with(&|n| n.appearance.set_stroke(Paint::solid(Color::BLACK)))),
+        ("a stroke of a group", {
+            let mut group = Node::group(NodeId(90), vec![Arc::new(plain.clone())]);
+            group.appearance.set_stroke(Paint::solid(Color::BLACK));
+            group
+        }),
     ];
     let wrong: Vec<&str> = cases.iter().filter(|(_, art)| brush::art_bends(art)).map(|(why, _)| *why).collect();
     assert!(wrong.is_empty(), "{wrong:?}");
-    // Beside the art, a stroked path that is one point: it draws only with caps that mark it.
-    let beside = |to: f64, cap: LineCap| {
+    // Beside the art, a stroked path.
+    let beside = |to: f64, change: &dyn Fn(&mut vectorcraft_doc::StrokeLayer)| {
         let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(to, 0.0)], false));
         let mut line = Node::path(NodeId(91), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
-        line.appearance.stroke_mut().unwrap().cap = cap;
+        change(line.appearance.stroke_mut().unwrap());
         brush::art_bends(&Node::group(NodeId(92), vec![Arc::new(plain.clone()), Arc::new(line)]))
     };
-    assert!(beside(0.0, LineCap::Butt), "a point with butt caps");
-    assert!(!beside(0.0, LineCap::Round), "a point with round caps");
-    assert!(!beside(10.0, LineCap::Butt), "a line");
+    assert!(beside(0.0, &|_| {}), "a point with butt caps");
+    assert!(beside(0.0, &|s| s.cap = LineCap::Round), "a point with round caps");
+    assert!(beside(10.0, &|_| {}), "a line");
+    assert!(!beside(10.0, &|s| s.brush = Some("Ribbon".into())), "a line with a brush");
+    assert!(!beside(10.0, &|s| s.effects.push(Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true })), "an effect");
 }
 
 /// What a writer counts for a copy of a brush's art in a look is what the reader compares: each
@@ -22854,7 +24884,8 @@ fn ribbon_with(changes: &[(usize, &str)]) -> (String, String) {
 /// fixed), flipped along or across, and Stretch Between Guides, whose guides come in as fractions of
 /// the art as it runs along the path (measured before it is flipped along it, so a flip along swaps
 /// them). Lengths without Stretch Between Guides aren't guides. A brush that scales its art
-/// proportionately comes into the panel with that option, and its path keeps its drawn look.
+/// proportionately comes into the panel with that option, and its path keeps a drawn look that the
+/// brush doesn't draw.
 #[test]
 fn an_art_brush_with_options_comes_in_brushed_with_them() {
     use vectorcraft_brush::{ArtBrush, ArtScale, Colorization};
@@ -23619,7 +25650,8 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
         assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
     }
     // A stroke with butt caps on a point of the art draws nothing, so the art still draws the look, at
-    // settings of the path's own and along a width of its own. One with round caps draws a dot.
+    // settings of the path's own and along a width of its own. One with round caps draws a dot, here
+    // inside the art and in its color, so the art draws the look too, but not a look with a dot beside it.
     let own = serde_json::json!({"width": 200.0});
     let (_, wide) = ribbon_with(&[(1, "2"), (7, "2"), (8, "2")]);
     let at = real_array("BSVariableWidthTValuesArray", &[0.0, 1.0]) + &real_array("BSCenteredWidthsArray", &[2.0, 0.5]);
@@ -23631,24 +25663,209 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
     for (why, style, look) in &cases {
         // Closed and in a very wide stroke too, which leaves the scale of the comparison as it is: it
         // still tells the look the brush draws at its own settings apart.
-        for (state, paint, live) in [("0 J 1 w", "S", true), ("0 J 5000 w", "s", true), ("1 J 1 w", "S", false)] {
+        for (state, paint, dot) in [("0 J 1 w", "S", false), ("0 J 5000 w", "s", false), ("1 J 1 w", "S", true)] {
             let end = "%AI8_EndBrushPattern\n";
-            let dotted = def.replacen(end, &format!("0 G\n{state}\n5 2 m\n5 2 L\n{paint}\n{end}"), 1);
+            let with_point = |at: &str| def.replacen(end, &format!("0 G\n{state}\n{at} m\n{at} L\n{paint}\n{end}"), 1);
+            let dotted = with_point("5 2");
             let (n, checks) = brushed_as(&dotted, style, look);
-            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{why}, {state}: {n:#?}");
-            assert_eq!(checks, usize::from(live), "{why}, {state}");
+            assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}, {state}: {n:#?}");
+            assert_eq!(checks, 1, "{why}, {state}");
             // With the point in the look as well.
             let (n, _) = brushed_as(&dotted, style, &format!("{look}0 G\n{state}\n40 40 m\n40 40 L\n{paint}\n"));
-            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{why}, {state}, in the look: {n:#?}");
+            assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}, {state}, in the look: {n:#?}");
+            if dot {
+                let (n, _) = brushed_as(&with_point("5 20"), style, look);
+                assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, {state}, beside the art: {n:#?}");
+            }
             let (n, _) = brushed_as(&dotted, style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
             assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, {state}: {n:#?}");
         }
     }
-    // Guides elsewhere than the brush's are no setting of a stroke.
-    let (_, style) = ribbon_with(&[(10, "1"), (11, "5"), (12, "10")]);
-    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
+}
+
+/// A path that scales its Art brush in another way than the brush does, or between guides of its own,
+/// opens with that scale where the brush then draws its look, and keeps the look where it is drawn at the
+/// brush's scale. Its guides come in as fractions of the art as it runs along the path.
+#[test]
+fn a_path_with_its_own_art_scale_opens_with_it_where_it_draws_its_look() {
+    use serde_json::json;
+    let guides = |start: f64, end: f64| json!({"mode": "betweenGuides", "start": start, "end": end});
+    let guided = [(10, "1"), (11, "10"), (12, "20")];
+    let cases = [
+        ("guides", vec![], guided.to_vec(), json!({"art_scale": guides(0.25, 0.5)})),
+        ("guides, flipped along", vec![], [&guided[..], &[(4, "1")]].concat(), json!({"art_scale": guides(0.5, 0.75), "flip_along": true})),
+        ("other guides than the brush's", guided.to_vec(), vec![(10, "1"), (12, "20")], json!({"art_scale": guides(0.0, 0.5)})),
+        ("its proportions kept", vec![], vec![(6, "1")], json!({"art_scale": {"mode": "proportional"}})),
+        ("stretched, the brush between guides", guided.to_vec(), vec![], json!({"art_scale": {"mode": "stretch"}})),
+        ("stretched, the brush in proportion", vec![(6, "1")], vec![], json!({"art_scale": {"mode": "stretch"}})),
+    ];
+    for (why, brush, path, own) in cases {
+        let ((def, _), (_, style)) = (ribbon_with(&brush), ribbon_with(&path));
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &own, None));
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), own), "{why}");
+        assert_eq!(checks, 1, "{why}");
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &json!({}), None));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, drawn at the brush's scale: {n:#?}");
+        assert_eq!(checks, 1, "{why}, drawn at the brush's scale");
+    }
+    // Settings no Art brush draws aren't a path's own either.
+    let (def, _) = ribbon_with(&[]);
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    for (why, path) in [
+        ("guides that leave no art between them", vec![(10, "1"), (11, "25"), (12, "20")]),
+        ("a guide before the art", vec![(10, "1"), (11, "-5"), (12, "10")]),
+        ("in proportion and between guides", vec![(6, "1"), (10, "1"), (11, "10"), (12, "20")]),
+        ("a scale of another value", vec![(6, "2")]),
+    ] {
+        let (n, checks) = brushed_as(&def, &ribbon_with(&path).1, &look);
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        assert_eq!(checks, 0, "{why}");
+    }
+}
+
+/// A filled path with a thin brushed stroke opens live when the look uses the path's own brush
+/// settings and keeps the look when it uses the brush's settings.
+#[test]
+fn a_filled_path_compares_its_thin_brushed_stroke_on_its_own() {
+    let (def, _) = ribbon_with(&[]);
+    let (_, style) = ribbon_with(&[(1, "2"), (7, "2"), (8, "2")]);
+    let blue = "0 0 0 0 0 0 1 Xa";
+    let fill_at = style.find("/BasicFilter :\n(Fill Style Filter)").unwrap();
+    let fill_end = style[fill_at..].find(" /Part ,\n").unwrap() + fill_at + " /Part ,\n".len();
+    let style = format!("{}{}{}", &style[..fill_at], fill_filter(blue), &style[fill_end..]);
+
+    let outline = "20 20 m\n20 1620 L\n1620 1620 L\n1620 20 L\n";
+    let mut path = kurbo::BezPath::new();
+    path.move_to((20.0, 80.0));
+    path.line_to((20.0, -1520.0));
+    path.line_to((1620.0, -1520.0));
+    path.line_to((1620.0, 80.0));
+    let hidden: String = outline.lines().map(|line| format!("%_{line}\n")).collect();
+    let read = |settings: &serde_json::Value| {
+        let stroke = drawn_along(&path, &def, "Ribbon", settings, None);
+        let look = format!("{blue}\n{outline}f\n{stroke}");
+        // Open, as the look is.
+        let object = brushed_path_as(&look).replace("%_20 20 m\n%_100 60 L\n%_n\n", &format!("{hidden}%_N\n"));
+        assert!(object.contains(&hidden), "{object}");
+        let r = read_ok(&format!("{def}{style}{}", layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        a[0].clone()
+    };
+    let own = serde_json::json!({"width": 200.0});
+    let live = read(&own);
+    assert!(matches!(live.kind, NodeKind::Path { .. }) && !fill(&live).is_none(), "{live:#?}");
+    let stroke = live.appearance.stroke().unwrap();
+    assert_eq!((stroke.brush.as_deref(), serde_json::Value::Object(stroke.brush_options.clone())), (Some("Ribbon"), own));
+    let drawn = read(&serde_json::json!({}));
+    assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{drawn:#?}");
+}
+
+/// A path with usable scale settings can open with a brush whose saved guides leave no art between them.
+#[test]
+fn a_path_can_override_unfit_art_brush_guides() {
+    use serde_json::{Value, json};
+    let (def, brush_style) = ribbon_with(&[(10, "1"), (11, "25"), (12, "20")]);
+    let full_span_style = ribbon_with(&[(10, "1")]).1;
+    let cases = [
+        (ribbon_with(&[(10, "1"), (11, "10"), (12, "20")]).1, json!({"art_scale": {"mode": "betweenGuides", "start": 0.25, "end": 0.5}})),
+        (ribbon_with(&[]).1, json!({"art_scale": {"mode": "stretch"}})),
+        (ribbon_with(&[(6, "1")]).1, json!({"art_scale": {"mode": "proportional"}})),
+        (full_span_style.clone(), json!({"art_scale": {"mode": "betweenGuides", "start": 0.0, "end": 1.0}})),
+    ];
+    for (style, own) in cases {
+        let look = drawn_with(&def, "Ribbon", &own, None);
+        let (n, checks) = brushed_as(&def, &style, &look);
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{own}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!(checks, 1, "{own}");
+        assert_eq!((st.brush.as_deref(), Value::Object(st.brush_options.clone())), (Some("Ribbon"), own));
+    }
+    let look = drawn_with(&def, "Ribbon", &json!({"art_scale": {"mode": "proportional"}}), None);
+    let (n, checks) = brushed_as(&def, &full_span_style, &look);
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    let (n, checks) = brushed_as(&def, &brush_style, &look);
     assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
     assert_eq!(checks, 0);
+}
+
+/// A path keeps its own guides if either moves too far relative to the shorter span of art between
+/// the guides. This also applies when both guides move together and the span stays the same.
+#[test]
+fn a_paths_own_guides_near_the_brushs_count_by_the_art_between_them() {
+    use serde_json::json;
+    let def = ribbon_with(&[(10, "1"), (11, "20"), (12, "19.97")]).0;
+    let own = json!({"art_scale": {"mode": "betweenGuides", "start": 0.5, "end": 1.0 - 19.98 / 40.0}});
+    let look = drawn_with(&def, "Ribbon", &own, None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "20"), (12, "19.98")]).1, &look);
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone()), checks), (Some("Ribbon"), own, 1));
+
+    let def = ribbon_with(&[(10, "1"), (11, "20"), (12, "19.98")]).0;
+    let own = json!({"art_scale": {"mode": "betweenGuides", "start": 20.01 / 40.0, "end": 1.0 - 19.97 / 40.0}});
+    let look = drawn_with(&def, "Ribbon", &own, None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "20.01"), (12, "19.97")]).1, &look);
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone()), checks), (Some("Ribbon"), own, 1));
+
+    // The same move away from guides that are far apart is within what files round to.
+    let def = ribbon_with(&[(10, "1"), (11, "2"), (12, "19.97")]).0;
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "2"), (12, "19.98")]).1, &look);
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 0));
+}
+
+/// A path whose Art brush scales its art proportionately, at the brush's own settings, opens with the
+/// brush where that draws its look, and keeps the look where the art is stretched.
+#[test]
+fn a_path_with_a_proportional_art_brush_opens_with_it_where_it_draws_its_look() {
+    use serde_json::json;
+    let (def, style) = ribbon_with(&[(6, "1")]);
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1));
+    let stretched = ribbon_with(&[]).0;
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&stretched, "Ribbon", &json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+}
+
+/// The setup of [`ribbon_with`]'s brush with a line beside the art's narrow block, stroked 2 wide in
+/// dashes and gaps of `dash`, and the style of a path with the brush.
+fn dashed_ribbon(dash: f64) -> (String, String) {
+    let (def, style) = ribbon_with(&[]);
+    let line = format!("f\n0 G\n0 J 0 j 2 w 10 M [{dash} {dash}]0 d\n20 6 m\n40 6 L\nS\n%AI8_EndBrushPattern");
+    (def.replace("f\n%AI8_EndBrushPattern", &line), style)
+}
+
+/// A path whose Art brush has a dashed stroke in its art opens with the brush where the stroke,
+/// stretched along the path with the art, draws the path's look. It keeps a look with other dashes.
+#[test]
+fn a_path_whose_art_brush_has_a_stroke_opens_with_it_where_it_draws_its_look() {
+    let none = serde_json::json!({});
+    let (def, style) = dashed_ribbon(10.0);
+    let r = read_ok(&format!("{def}{}", layer("")));
+    let vectorcraft_brush::BrushKind::Art(brush) = brush_named(&vectorcraft_brush::library(&r.doc), "Ribbon").clone() else { panic!("art") };
+    let mut dashes = vec![];
+    brush.art.walk(&mut |n| dashes.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).and_then(|s| s.dash.clone()).map(|d| d.pattern)));
+    assert_eq!(dashes, [[10.0, 10.0]], "{:#?}", brush.art);
+
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &none, None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1));
+
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&dashed_ribbon(2.5).0, "Ribbon", &none, None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
 }
 
 /// Array `key` of a filter, holding `values`.
@@ -23772,6 +25989,27 @@ fn paths_with_their_own_settings_of_a_large_brush_past_the_work_keep_the_look() 
     assert_eq!(live, [vec![true; first], vec![false; n - first]].concat());
 }
 
+/// Counting what a path too large for one check takes comes off the import's work
+/// ([`brush::MAX_DRAWN_WORK`]) by the points the counting went through. After 40 paths of 500 wide
+/// curves, a line has no work left and keeps its look, as it does past the checks; after two of them it
+/// opens with the brush.
+#[test]
+fn paths_too_large_to_check_take_the_work_of_counting_them() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let style = brushed_style("Six D", 1.0, [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6], 0);
+    let look = drawn_with(&def, "Six D", &serde_json::json!({"size": 12.0}), None);
+    let there_and_back = "%_20 6680 5020 6680 5020 20 C\n%_5020 6680 20 6680 20 20 C\n".repeat(250);
+    let large = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 20 m\n{there_and_back}%_n\n1 (Inked) XW\n");
+    let live = |n: usize| {
+        brush::BRUSH_CHECKS_MADE.set(0);
+        let r = read_ok(&format!("{def}{style}{}", layer(&format!("{}{}", large.repeat(n), brushed_path_as(&look)))));
+        assert_eq!(brush::BRUSH_CHECKS_MADE.get(), n + 1);
+        paths_among(&r.doc)
+    };
+    assert_eq!(live(2), [false, false, true]);
+    assert_eq!(live(40), [false; 41]);
+}
+
 /// A compound path whose brush could draw more than one check may ([`brush::MAX_PATH_WORK`]) keeps its
 /// look: each subpath of a stroke whose nib follows the pen counts for over 2,000 corners, so ten
 /// lines open with the brush and a hundred don't.
@@ -23819,6 +26057,249 @@ fn a_long_path_whose_brush_art_takes_too_many_points_keeps_the_look() {
         paths_among(&r.doc)
     };
     assert_eq!([live(2000.0), live(6000.0)], [[true], [false]]);
+}
+
+/// A drop shadow 3 pt to the right and 12 pt down, as sharp as the object, in black at 75%.
+const SHARP_SHADOW: &str = "/BasicFilter :\n(Adobe Drop Shadow) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n2 /Int (blnd) ,\n\
+     0.75 /Real (opac) ,\n3 /Real (horz) ,\n12 /Real (vert) ,\n0 /Real (blur) ,\n1 /Int (csrc) ,\n100 /Real (dark) ,\n; /Dict ;\n /Part ,\n";
+
+/// Zig Zag of 3 pt with one ridge per segment and corner points.
+const ONE_RIDGE: &str = "/BasicFilter :\n(Adobe Zigzag) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (amount) ,\n\
+     1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n; /Dict ;\n /Part ,\n";
+
+/// `style`, an [`art_style`], with `effects` on its whole object.
+fn with_effects(style: &str, effects: &str) -> String {
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    assert!(style.contains(chain), "{style}");
+    style.replacen(chain, &format!("{chain}{effects}"), 1)
+}
+
+/// A line from (20, 40) to (100, 40) with the drawn look `look` and the style `Inked`.
+fn level_line_as(look: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 40 m\n%_100 40 L\n%_N\n1 (Inked) XW\n")
+}
+
+/// The lines through `points`, y down.
+fn lines_through(points: &[(f64, f64)]) -> kurbo::BezPath {
+    let (first, rest) = points.split_first().unwrap();
+    let mut path = kurbo::BezPath::new();
+    path.move_to(*first);
+    for p in rest {
+        path.line_to(*p);
+    }
+    path
+}
+
+/// The line of [`level_line_as`] as it is, y down.
+const LEVEL: [(f64, f64); 2] = [(20.0, 60.0), (100.0, 60.0)];
+
+/// That line under [`ONE_RIDGE`], worked out by hand: its ends 3 pt up the page and its middle 3 pt down.
+const RIDGED: [(f64, f64); 3] = [(20.0, 57.0), (60.0, 63.0), (100.0, 57.0)];
+
+/// The effects that the one object of the file with the setup `def`, the style `style` and
+/// [`level_line_as`] of `look` opens with on its path in the brush `Ribbon`, or `None` when it opens as its
+/// drawn look, with the note about it.
+fn ribbon_line_effects(def: &str, style: &str, look: &str) -> Option<Vec<String>> {
+    let r = read_ok(&format!("{def}{style}{}", layer(&level_line_as(look))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let noted = r.warnings.iter().any(|w| w.contains("drawn look"));
+    if matches!(a[0].kind, NodeKind::Group { .. }) {
+        assert!(noted, "{:?}", r.warnings);
+        return None;
+    }
+    assert!(matches!(a[0].kind, NodeKind::Path { .. }) && !noted, "{a:#?} {:?}", r.warnings);
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+    Some(a[0].appearance.effects.iter().map(|e| e.id.clone()).collect())
+}
+
+/// A path with an Art brush and live effects opens with both where the brush, drawn along the path as
+/// Zig Zag leaves it, draws the path's drawn look, and keeps a look drawn along another outline. A
+/// look of paths alone has no shadow in it, so none is looked for.
+#[test]
+fn an_art_brushed_path_opens_with_its_effects_where_they_draw_its_look() {
+    let (def, style) = ribbon_with(&[]);
+    let along = |points: &[(f64, f64)]| drawn_along(&lines_through(points), &def, "Ribbon", &serde_json::json!({}), None);
+    let (level, ridged) = (along(&LEVEL), along(&RIDGED));
+    let both = format!("{ONE_RIDGE}{SHARP_SHADOW}");
+    let hidden = ONE_RIDGE.replacen("/Filter ,\n1 /Visible", "/Filter ,\n0 /Visible", 1);
+    let (zig_zag, shadow) = ("distort.zigZag", "stylize.dropShadow");
+    let cases = [
+        ("a shadow", SHARP_SHADOW, &level, Some(vec![shadow])),
+        ("Zig Zag", ONE_RIDGE, &ridged, Some(vec![zig_zag])),
+        ("both", both.as_str(), &ridged, Some(vec![zig_zag, shadow])),
+        ("a hidden Zig Zag", hidden.as_str(), &level, Some(vec![zig_zag])),
+        ("a hidden Zig Zag, the look along the ridge", hidden.as_str(), &ridged, None),
+        ("a shadow, the look along a ridge", SHARP_SHADOW, &ridged, None),
+        ("Zig Zag, the look along the line", ONE_RIDGE, &level, None),
+        ("both, the look along the line", both.as_str(), &level, None),
+    ];
+    for (what, effects, look, want) in cases {
+        let want = want.map(|ids| ids.into_iter().map(str::to_string).collect::<Vec<_>>());
+        assert_eq!(ribbon_line_effects(&def, &with_effects(&style, effects), look), want, "{what}");
+    }
+}
+
+/// The setup of [`ribbon_with`] with the colorization `colorization` and its style, the brush's art three
+/// blocks side by side, 24 pt high: black, a dark gray and a light one.
+fn tall_ribbon(colorization: &str) -> (String, String) {
+    let (def, style) = ribbon_with(&[(0, colorization)]);
+    let tall = blocks(&[[0.0; 3], [0.25; 3], [0.75; 3]]).replace(" 4 L", " 24 L");
+    assert_eq!(tall.matches(" 24 L").count(), 6, "{tall}");
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{tall}%AI8_EndBrushPattern\n");
+    (def.replace(&lopsided_art("Ribbon art"), &section), style)
+}
+
+/// An Art brush in Tints and Shades on a path with Zig Zag and a shadow opens with them where the look
+/// has the brush's shades along the ridge. A look in the brush's Tints there, and one in its shades
+/// along another line, stay.
+#[test]
+fn an_art_brush_in_tints_and_shades_opens_with_effects_where_its_look_has_its_colors() {
+    let (tints, _) = tall_ribbon("1");
+    let (shades, style) = tall_ribbon("2");
+    let style = with_effects(&style, &format!("{ONE_RIDGE}{SHARP_SHADOW}"));
+    let along = |def: &str, points: &[(f64, f64)]| drawn_along(&lines_through(points), def, "Ribbon", &serde_json::json!({}), None);
+    let both = Some(vec!["distort.zigZag".to_string(), "stylize.dropShadow".to_string()]);
+    assert_eq!(ribbon_line_effects(&shades, &style, &along(&shades, &RIDGED)), both);
+    assert_eq!(ribbon_line_effects(&shades, &style, &along(&tints, &RIDGED)), None, "the brush's tints");
+    // The ribbon is 24 pt high, so a line 20 pt away draws most of it elsewhere.
+    let away = LEVEL.map(|(x, y)| (x, y - 20.0));
+    assert_eq!(ribbon_line_effects(&shades, &style, &along(&shades, &away)), None, "along another line");
+}
+
+/// A drawn look that holds the shadow as an image is compared with the path drawn with its shadow: the
+/// path opens with its Art brush and the shadow where the image is where the shadow falls, and keeps
+/// the look where the image is elsewhere, or the brush's colors are others than the look's.
+#[test]
+fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_match() {
+    // The ribbon is 24 pt high around the line at y 40, so its shadow fills 23 to 103 across and 16
+    // to 40 up the page, drawn here in pixels of half a point.
+    let shadow_at = |top: f64| {
+        let row = |sample: &str| format!("%{}\n", sample.repeat(160));
+        let (color, alpha) = (row("000000").repeat(48), row("BF").repeat(48));
+        format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 23 {top} ] 0 0 160 48 160 48 8 3 1 0 0 0 XI\n{color}{alpha}%AI5_EndRaster\nF\n")
+    };
+    let ribbon = |def: &str| drawn_along(&lines_through(&LEVEL), def, "Ribbon", &serde_json::json!({}), None);
+    let (tints, tints_style) = tall_ribbon("1");
+    let (shades, shades_style) = tall_ribbon("2");
+    let shadow = Some(vec!["stylize.dropShadow".to_string()]);
+    let (tinted, shaded) = (ribbon(&tints), ribbon(&shades));
+    let linked = shaded.replacen(" Xa\n", " (Brand ink) 0 1 Xk\n", 1);
+    assert_ne!(linked, shaded);
+    let (there, elsewhere) = (shadow_at(40.0), shadow_at(90.0));
+    let clear = format!("0 0 0 0 0 Xy\n{elsewhere}0 1 0 0 0 Xy\n");
+    let cases = [
+        ("tints", &tints, &tints_style, &there, &tinted, shadow.clone()),
+        ("tints, the shadow elsewhere", &tints, &tints_style, &elsewhere, &tinted, None),
+        ("tints, an image with an opacity of 0 elsewhere", &tints, &tints_style, &clear, &tinted, shadow.clone()),
+        ("tints and shades", &shades, &shades_style, &there, &shaded, shadow),
+        ("tints and shades, the look in tints", &shades, &shades_style, &there, &tinted, None),
+        ("tints and shades, a color of the look in a swatch", &shades, &shades_style, &there, &linked, None),
+    ];
+    for (what, def, style, image, ribbon, want) in cases {
+        let look = format!("{image}{ribbon}");
+        assert_eq!(ribbon_line_effects(def, &with_effects(style, SHARP_SHADOW), &look), want, "{what}");
+    }
+}
+
+/// An image-only look, including a clipped image, preserves a brushed path with Gaussian Blur when the pixels match.
+#[test]
+fn an_art_brushed_path_with_blur_opens_when_its_image_only_look_matches() {
+    let (def, style) = ribbon_with(&[(0, "2")]);
+    let block = blocks(&[[0.0; 3]]).replace(" 4 L", " 24 L");
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{block}%AI8_EndBrushPattern\n");
+    let settings = raster_settings("%_72 /Int (dpi.) ,\n");
+    let def = format!("{settings}{}", def.replace(&lopsided_art("Ribbon art"), &section));
+    let style = with_effects(&style, &gaussian_blur(0.0));
+    // Radius zero leaves the 80 by 24 point block black. The image covers the same rectangle.
+    let image = |sample: &str| {
+        let row = format!("%{}\n", sample.repeat(160));
+        format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 20 52 ] 0 0 160 48 160 48 8 3 0 0 0 0 XI\n{}%AI5_EndRaster\nF\n", row.repeat(48))
+    };
+    let blur = Some(vec!["blur.gaussian".to_string()]);
+    let (black, red) = (image("000000"), image("FF0000"));
+    let clip = rect_path(20.0, 28.0, 100.0, 52.0);
+    let clipped = |paint: &str, art: &str| format!("q\n0 g\n{clip}h\nW\n{paint}\n{art}Q\n");
+    assert_eq!(ribbon_line_effects(&def, &style, &black), blur);
+    assert_eq!(ribbon_line_effects(&def, &style, &red), None);
+    assert_eq!(ribbon_line_effects(&def, &style, &clipped("n", &black)), blur);
+    assert_eq!(ribbon_line_effects(&def, &style, &clipped("n", &red)), None);
+    assert_eq!(ribbon_line_effects(&def, &style, &clipped("f", &black)), None);
+}
+
+#[test]
+fn an_art_brushed_path_uses_raster_settings_that_follow_its_drawn_look() {
+    let (def, style) = ribbon_with(&[(0, "2")]);
+    let block = blocks(&[[0.0; 3]]).replace(" 4 L", " 24 L");
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{block}%AI8_EndBrushPattern\n");
+    let def = def.replace(&lopsided_art("Ribbon art"), &section);
+    let style = with_effects(&style, &gaussian_blur(0.0));
+    let rows = format!("%{}\n", "000000".repeat(160)).repeat(48);
+    let image = format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 20 52 ] 0 0 160 48 160 48 8 3 0 0 0 0 XI\n{rows}%AI5_EndRaster\nF\n");
+    let artwork = layer(&level_line_as(&image));
+    let settings = raster_settings("%_144 /Int (dpi.) ,\n");
+
+    // The zero-radius blur gives a flat image, so check the comparison's resolution directly.
+    super::envelope::LAST_COMPARISON_PPI.set(None);
+    let r = read_ok(&format!("{def}{style}{artwork}{settings}"));
+    assert_eq!(super::envelope::LAST_COMPARISON_PPI.get(), Some(144.0));
+    assert_eq!(r.doc.raster_effects_ppi, 144.0);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+    let [blur] = a[0].appearance.effects.as_slice() else { panic!("{a:#?}") };
+    assert_eq!(blur.id, "blur.gaussian");
+}
+
+/// A path with a Calligraphic brush and Zig Zag opens with both where the brush draws the look along
+/// the ridge, or along the line with Zig Zag hidden, and keeps a look drawn along the other.
+#[test]
+fn a_calligraphic_brushed_path_opens_with_zig_zag_where_the_brush_draws_its_look() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let hidden = ONE_RIDGE.replacen("/Filter ,\n1 /Visible", "/Filter ,\n0 /Visible", 1);
+    let live = |zig_zag: &str, points: &[(f64, f64)]| {
+        let style = with_effects(&brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), zig_zag);
+        let look = drawn_along(&lines_through(points), &def, "Six D", &serde_json::json!({}), None);
+        let r = read_ok(&format!("{def}{style}{}", layer(&level_line_as(&look))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        a[0].appearance.stroke().is_some_and(|s| s.brush.is_some()) && a[0].appearance.effects.len() == 1
+    };
+    assert_eq!([live(ONE_RIDGE, &RIDGED), live(ONE_RIDGE, &LEVEL)], [true, false]);
+    assert_eq!([live(&hidden, &RIDGED), live(&hidden, &LEVEL)], [false, true], "a hidden Zig Zag");
+}
+
+/// Each path with an Art brush and effects takes one of the checks an import has for brushed paths, and
+/// the work of drawing it: the paths past either keep their looks.
+#[test]
+fn art_brushed_paths_with_effects_past_the_checks_keep_the_look() {
+    let (def, style) = ribbon_with(&[]);
+    let look = drawn_along(&lines_through(&RIDGED), &def, "Ribbon", &serde_json::json!({}), None);
+    let n = MAX_BRUSH_CHECKS + 1;
+    brush::BRUSH_CHECKS_MADE.set(0);
+    let r = read_ok(&format!("{def}{}{}", with_effects(&style, ONE_RIDGE), layer(&level_line_as(&look).repeat(n))));
+    let live = paths_among(&r.doc);
+    let first = live.iter().take_while(|l| **l).count();
+    assert!((1..n).contains(&first), "{first}");
+    assert_eq!(live, [vec![true; first], vec![false; n - first]].concat());
+    assert!((first..n).contains(&brush::BRUSH_CHECKS_MADE.get()), "{}", brush::BRUSH_CHECKS_MADE.get());
+}
+
+/// Paths over the reshaping limit keep their looks and leave budget for the next path.
+#[test]
+fn art_brushed_paths_over_the_reshaping_limit_leave_work_for_later_paths() {
+    let (def, style) = ribbon_with(&[]);
+    let look = drawn_along(&lines_through(&RIDGED), &def, "Ribbon", &serde_json::json!({}), None);
+    let path = level_line_as(&look);
+    let many_ridges = ONE_RIDGE.replace("1 /Real (ridges)", "100 /Real (ridges)").repeat(3);
+    let costly = with_effects(&style, &many_ridges).replace("(Inked)", "(Many Ridges)");
+    let costly = costly.strip_suffix("%AI9_EndArtStyles\n").unwrap();
+    let styles = with_effects(&style, ONE_RIDGE).replacen("%AI9_BeginArtStyles\n", costly, 1);
+    let n = brush::MAX_DRAWN_WORK / brush::MAX_PATH_WORK + 1;
+    let paths = path.replace("(Inked)", "(Many Ridges)").repeat(n) + &path;
+    let r = read_ok(&format!("{def}{styles}{}", layer(&paths)));
+    assert_eq!(paths_among(&r.doc), [vec![false; n], vec![true]].concat());
 }
 
 /// An Art brushed path keeps its drawn look when the brush wouldn't draw it the way the file does:
@@ -23973,7 +26454,44 @@ fn an_art_brushed_stroke_takes_the_brush_the_panel_keeps_under_its_name() {
     assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "a Pattern brush doesn't take the name of the Art brush after it");
 }
 
-/// Type drawn with an Art brush keeps its drawn look under the type, which takes no style.
+/// Type with an Art brush waits over its drawn look to be laid out and compared with it, as many
+/// strokes as there are checks for. With a brush the panel doesn't have, it doesn't wait.
+#[test]
+fn type_with_an_art_brush_waits_within_the_checks() {
+    let object = |i: usize| {
+        let own: String =
+            format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{i} /StoryIndex ,\n;\n").lines().map(|l| format!("%_{l}\n")).collect();
+        format!("0 Ae\nu\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n{own}1 (Inked) XW\n", rect_path(20.0, 18.0, 100.0, 62.0))
+    };
+    let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let waiting = |brush: &str, n: usize| {
+        let objects: String = (0..n).map(object).collect();
+        let r = read_ok(&format!("{def}{}{}", art_style(brush, 1.0, STRETCHED, ""), layer(&objects)));
+        assert_eq!(art(&r.doc).len(), 2 * n, "each look and its type: {:?}", r.warnings);
+        r.warped_type.dashed.iter().map(|d| d.brushed).collect::<Vec<_>>()
+    };
+    let most = super::MAX_BRUSHED_TYPE;
+    assert_eq!(waiting("Ribbon", 2), [1, 1]);
+    assert_eq!(waiting("Ribbon", most + 1), vec![1; most]);
+    assert_eq!(waiting("Other", 1), [0; 0]);
+}
+
+/// Type with a Calligraphic brush the panel keeps takes its style without waiting, though an Art
+/// brush of that name, whose art the file doesn't have, comes before it.
+#[test]
+fn a_left_out_art_brush_keeps_no_calligraphic_type_waiting() {
+    let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
+    let object = format!("0 Ae\nu\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n{own}1 (Inked) XW\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let brushes = format!("{}{}", plugin_object(ART_BRUSH, "Six D", RIBBON), plugin_object(CALLIGRAPHIC, "Six D", SIX_D));
+    let r = read_ok(&format!("{brushes}{}{}", brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), layer(&object)));
+    assert_eq!(r.warped_type.dashed.len(), 0, "{:?}", r.warnings);
+    let mut brushed = vec![];
+    r.doc.walk(|n| brushed.extend(n.appearance.stroke().and_then(|s| s.brush.clone())));
+    assert_eq!(brushed, ["Six D"], "{:?}", r.warnings);
+}
+
+/// Type drawn with an Art brush keeps its drawn look under the type, which takes no style until it is
+/// laid out.
 #[test]
 fn type_with_an_art_brush_keeps_its_drawn_look() {
     let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
@@ -24379,7 +26897,7 @@ fn a_pattern_fill_in_brush_art_turns_over_with_the_art() {
     }
 }
 
-use read::{GRAPH_PLAIN, GRAPH_UNENDED};
+use read::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED};
 use vectorcraft_doc::{GraphKind, TickLength};
 
 /// Editing data in the legacy format (version 7 specification, chapter 2): `%AI5_FileFormat 2.0`,
@@ -24637,6 +27155,56 @@ fn a_graph_whose_records_read_whole_keeps_its_data_and_settings() {
     let axes = kids[2].children().unwrap()[0].geometric_bounds().unwrap();
     assert!(same_rect(g.rect, axes), "the plot is where the axes are: {:?} {axes:?}", g.rect);
     assert_eq!(g.placed, a[0].geometric_bounds());
+}
+
+/// A graph whose scale goes below 0 keeps its data with its horizontal axis line at the zero of the scale, on the
+/// top edge of the plot when the whole scale is below 0, and with that line on the plot's bottom edge. With the
+/// line anywhere else it stays plain art, as a graph without values below 0 does with a line above the bottom edge.
+#[test]
+fn a_graph_with_values_below_0_has_its_axis_line_at_the_zero_of_its_scale() {
+    // The plot is from 100 at the bottom to 200 at the top.
+    let left = |y: u32| format!("100 200 m\n100 100 L\nS\n100 {y} m\n300 {y} L\nS\n");
+    let right = |y: u32| format!("300 200 m\n300 100 L\nS\n100 {y} m\n300 {y} L\nS\n");
+    let below = |text: &str| text.replace("(Q1) Gc 5 3", "(Q1) Gc -5 3");
+    let left_limits = |limits: &str| live_graph().replace("%_0 14 0 0 0 2 0 ( units) GA", &format!("%_1 14 {limits} 2 0 ( units) GA"));
+    let on_right = live_graph().replace("44 Gy", "45 Gy").replace("%_0 14 0 0 0 0 0 () GA", "%_1 14 -10 30 10 0 0 () GA");
+    let painted = stroked_axes("%_1 Gp\n%_4 Gi\n%_17 0 Gx\n%_GX\n", "0.5 0 0 0 K\n2 w");
+    let closed_line = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\ns\n";
+    let guide = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\n(S) *\n";
+    // A closed box around the part of the plot above 0.
+    let boxed = format!("100 200 m\n100 100 L\nS\n{}s\n", rect_path(100.0, 140.0, 300.0, 200.0));
+    // Three sides of that box, open on the right, with a fill.
+    let open_box = "100 200 m\n100 100 L\nS\n0 g\n300 200 m\n100 200 L\n100 140 L\n300 140 L\nB\n";
+    // The series West as a line at 0 from side to side of the plot.
+    let west = west_line().replace("140 120 m\n180 150 L", "100 140 m\n300 140 L");
+    let series_line = below(&customized("%_1 Gl\n%_7 0 0 14 0 1 0 0 6 44 Gy\n%_2 1 Gx\n%_GX\n", [series_bar(110.0), west]));
+    for (what, text, plain) in [
+        // From -5 to 7.5 in steps of 2.5.
+        ("values below 0", with_edges(&below(&live_graph()), &left(140)), false),
+        ("values below 0, a closed line at zero", with_edges(&below(&live_graph()), closed_line), false),
+        ("values below 0, a guide at zero", with_edges(&below(&live_graph()), guide), true),
+        ("values below 0, the line on the bottom edge", below(&live_graph()), false),
+        ("values below 0, the line between the two", with_edges(&below(&live_graph()), &left(120)), true),
+        ("values below 0, painted axis lines", with_edges(&below(&painted), &left(140)), false),
+        ("limits around 0", with_edges(&left_limits("-10 30 10"), &left(125)), false),
+        ("limits around 0 on the right", with_edges(&on_right, &right(125)), false),
+        ("limits below 0", with_edges(&left_limits("-20 -10 5"), &left(200)), false),
+        ("limits below 0, the line in the plot", with_edges(&left_limits("-20 -10 5"), &left(140)), true),
+        ("no values below 0, the line above the bottom edge", with_edges(&live_graph(), &left(140)), true),
+        ("values below 0, a box in place of the axis line", with_edges(&below(&live_graph()), &boxed), true),
+        ("values below 0, an open filled box in place of the axis line", with_edges(&below(&live_graph()), open_box), true),
+        ("values below 0, a series' line along the axis line", with_edges(&series_line, &left(140)), false),
+        ("values below 0, a series' line and no axis line", with_edges(&series_line, "100 200 m\n100 100 L\nS\n"), true),
+    ] {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let warnings: &[&str] = if plain { &[GRAPH_PLAIN] } else { &[] };
+        assert_eq!(r.warnings, warnings, "{what}");
+        assert_eq!(live_graphs(&r.doc).0.len(), usize::from(!plain), "{what}");
+    }
+    let g = one_live_graph(&with_edges(&below(&painted), &left(140)));
+    assert_eq!(g.cells(), [[Some(-5.0), Some(3.0)], [Some(7.0), None], [Some(4.0), Some(6.0)]]);
+    let stroke = g.label_styles.axis_rows.as_ref().map(|rows| (rows.paint.stroke.clone(), rows.paint.stroke_width));
+    assert_eq!(stroke, Some((Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), Some(2.0))));
 }
 
 /// The graph types the records give: 5 grouped column, 6 stacked column, 7 line, 10 area; and the
@@ -25243,15 +27811,57 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
     }
 }
 
+/// A paint style given to a series that is drawn with copies of a design is the paint the series keeps under the design
+/// when every copy is in the design's own paint. With a copy in another paint the graph keeps its drawn art as plain
+/// objects, with one note.
+#[test]
+fn a_paint_style_under_a_design_is_kept_when_the_copies_show_the_design() {
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    let customs = "%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n%_1 Gl\n%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n";
+    for (color, live) in [("1 0 0 Xa", true), ("0 0 0 1 k", true), ("0 1 0 0 k", false)] {
+        let west = design_copy(140.0).replace("0 0 0 1 k", color);
+        let s = pattern_read7(&setup, &layer7("Graph", &customized(customs, [design_copy(110.0), west])));
+        let (graphs, _) = live_graphs(&s.doc);
+        if !live {
+            assert_eq!((s.warnings.as_slice(), graphs.len()), (&[GRAPH_PLAIN.to_string()][..], 0), "{color}");
+            continue;
+        }
+        assert_eq!((s.warnings.len(), graphs.len()), (0, 1), "{color}: {:?}", s.warnings);
+        let g = graphs[0].extras().graph.clone().unwrap();
+        assert_eq!(g.series_columns.iter().flatten().filter(|c| c.design == "Bars").count(), 2, "{color}");
+        let kept = vectorcraft_doc::SeriesPaint { fill: Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), ..Default::default() };
+        assert_eq!(g.series_paints, [vectorcraft_doc::SeriesPaint::default(), kept], "{color}");
+    }
+    let (design, whole) = customs.split_once("%_1 Gl\n").unwrap();
+    let whole = format!("%_1 Gl\n{whole}");
+    let legend = whole.replace("%_2 0 Gx", "%_19 0 Gx");
+    let marks = whole.replace("%_2 0 Gx", "%_6 0 Gx");
+    let other_marks = marks.replace("%_0 1 0 0 k", "%_1 0 0 0 k");
+    for (what, paints) in [
+        ("whole series then legend", format!("{whole}{legend}")),
+        ("legend then whole series", format!("{legend}{whole}")),
+        ("marks alone", marks),
+        ("whole series then different marks", format!("{whole}{other_marks}")),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &designed_columns(&format!("{design}{paints}"))));
+        assert_eq!(s.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&s.doc), (vec![], 0), "{what}");
+    }
+}
+
 /// The one live graph of a file whose layer holds `text`, read without a warning.
 fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
     one_live_graph_with_header(text, "")
 }
 
 fn one_live_graph_with_header(text: &str, header: &str) -> Box<vectorcraft_doc::GraphSpec> {
+    one_live_graph_with_notes(text, header, &[])
+}
+
+fn one_live_graph_with_notes(text: &str, header: &str, notes: &[&str]) -> Box<vectorcraft_doc::GraphSpec> {
     let file = stream7(&layer7("Graph", text)).replacen("%%EndComments", &format!("{header}%%EndComments"), 1);
     let r = read(file.as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
-    assert_eq!(r.warnings.len(), 0, "{text}: {:?}", r.warnings);
+    assert_eq!(r.warnings, notes, "{text}");
     let (graphs, tagged) = live_graphs(&r.doc);
     assert_eq!((graphs.len(), tagged), (1, 2), "{text}");
     graphs[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
@@ -25517,7 +28127,8 @@ fn a_series_in_its_default_color_takes_the_paint_of_its_customizations() {
         ("a pattern", format!("{red}%_(Bars) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", apply("1 1", 2)), &stroked),
         ("a color with a long name", format!("{red}%_0 1 0 0 ({long}) 0 x\n{}", apply("1 1", 2)), &stroked),
     ] {
-        let g = one_live_graph(&plain_columns(&customs));
+        let notes: &[_] = if what == "a pattern" { &[GRAPH_PATTERN_UNREAD] } else { &[] };
+        let g = one_live_graph_with_notes(&plain_columns(&customs), "", notes);
         assert_eq!(g.series_paints[0], *want, "{what}");
         assert_eq!(g.series_paints[1], drawn, "{what}: its art isn't in the default color");
     }
@@ -26455,6 +29066,18 @@ fn a_multi_layer_mask_can_be_linked_area_type() {
     assert_ne!(threads[0], threads[1], "each layer has a copy of its own");
 }
 
+/// Later area type flows around the frames of a multi-layer mask of linked type with wrap options, so as a mask it clips its
+/// own group alone, with a warning. After such a mask without the options it clips the whole layer.
+#[test]
+fn linked_type_with_wrap_options_as_a_multi_layer_mask_is_a_wrap_object() {
+    let (linked, area, square) = (linked_type("7"), wrapped_area("7"), masked(15.0));
+    for (own, wraps) in [(String::new(), false), (wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]), true)] {
+        let r = read7(&format!("{}Mb\n{linked}{own}Md\n{square}MB\n*w\n{area}{square}*W\n{END7}", begin7("A", 1)));
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), wraps, "{:?}", r.warnings);
+        assert!(matches!(r.doc.layers[0].kind, NodeKind::Layer { clip, .. } if clip != wraps), "{:?}", r.doc.layers[0]);
+    }
+}
+
 /// Each layer's copy of a mask of type counts its characters and the points of its frames against the reader's limit of
 /// objects.
 #[test]
@@ -26467,9 +29090,20 @@ fn copies_of_a_multi_layer_mask_of_type_count_its_characters_and_the_points_of_i
         format!("{}Mb\n{mask}Md\n{}{END7}{more}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("Z", 1))
     };
     let story = "a".repeat(20_000);
-    for mask in [linked, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
+    let compound = format!("*u\n{linked}{}*U\n", clip_rect([5.0, 10.0, 25.0, 45.0], true));
+    for mask in [linked, compound, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
         assert_eq!(read7(&body(&mask, 1)).doc.layers.len(), 3);
         let refused = read(mask_stream7(&body(&mask, 220)).as_bytes()).err();
+        assert_eq!(refused.as_deref(), Some("it has more than 4000000 objects"));
+    }
+    // A linked story is laid out through its frames, so its characters count once for each. Counted once, the 151 copies of
+    // these two frames of four points each would stay under 3.2 million.
+    let linked = linked_type("7").replace("(Linked )", &format!("({story})"));
+    let compound = format!("*u\n{linked}{}*U\n", clip_rect([5.0, 10.0, 25.0, 45.0], true));
+    for mask in [linked, compound] {
+        let doc = read7(&body(&mask, 1)).doc;
+        assert_eq!(doc.text_threads.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2], "each layer's copy has both frames");
+        let refused = read(mask_stream7(&body(&mask, 150)).as_bytes()).err();
         assert_eq!(refused.as_deref(), Some("it has more than 4000000 objects"));
     }
 }
@@ -27029,6 +29663,29 @@ fn the_asset_export_collection_opens_with_its_assets_and_their_art() {
     assert_eq!(asset_lefts(&read_ok(&format!("{record}{}", asset_art())).doc), [("Pair".to_string(), vec![10.0, 110.0])]);
     // Without the collection, there are no assets.
     assert!(read_ok(&asset_art()).doc.assets.is_empty());
+}
+
+/// An asset that names a stand-in holds the first type mask, with a warning when there are several.
+#[test]
+fn an_asset_that_names_a_group_of_type_masks_holds_the_first() {
+    let area = wrapped_area("7");
+    let square = masked(20.0);
+    let id = art_id(2);
+    for (member, second, warns) in [(2, area.as_str(), true), (2, "", false), (3, area.as_str(), false)] {
+        let record = asset_record(&[("1", "Mask", &[member])]);
+        let body = format!("{record}{}q\n*w\n{area}{second}*W\n{id}{square}Q\n{END7}", begin7("A", 0));
+        let r = read7(&body);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(read::SHARED_TYPE_ASSET)), warns, "{:?}", r.warnings);
+        if member == 2 {
+            let a = art(&r.doc);
+            let (first, _) = clip_and_art(&a[0]);
+            assert!(matches!(first.kind, NodeKind::Text(_)));
+            let [asset] = r.doc.assets.as_slice() else { panic!("{:?}", r.doc.assets) };
+            assert_eq!(asset.nodes, [first.id]);
+        } else {
+            assert!(r.doc.assets.is_empty());
+        }
+    }
 }
 
 /// Only the first `/Document` dictionary's Asset Export collection is read: when it has no assets,

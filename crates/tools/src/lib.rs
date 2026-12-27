@@ -25,6 +25,7 @@ pub mod distort;
 pub mod draw2;
 pub mod drawn;
 pub mod extra;
+pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
 pub mod meshblend;
@@ -78,6 +79,7 @@ mod cursor;
 mod input;
 mod kept_patterns;
 mod readout;
+mod swatch_place;
 
 pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
@@ -88,6 +90,7 @@ pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
+pub use swatch_place::{SwatchPlace, SwatchPlaces};
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
 #[derive(Clone, Debug, PartialEq)]
@@ -163,7 +166,8 @@ pub enum SurroundingUnit {
 /// What a click would act on ([`Tool::hover_object`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
-    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    /// The object: what the Eyedropper reads or changes, or the type a Type tool edits or the path it
+    /// uses.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
@@ -334,6 +338,11 @@ pub trait Tool: Send {
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
     }
+    /// The text [`Self::text_input`] would insert for `s` now, such as a document's own quote for a
+    /// straight one; `None` when it would insert nothing.
+    fn text_as_inserted(&self, _cx: &ToolContext, _s: &str) -> Option<String> {
+        None
+    }
     /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
     /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
     fn value_box_open(&self) -> bool {
@@ -394,7 +403,7 @@ pub trait Tool: Send {
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
     /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
-    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// the type a Type tool would edit or the path it would set type in or along, whatever it says. None when a click there
     /// acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
@@ -535,6 +544,8 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         quickpen::ID => Box::new(quickpen::QuickPenTool::default()),
         // Not in the toolbar: `file.place.queue` loads it.
         "place" => Box::new(place::PlaceTool::default()),
+        // Not in the toolbar: `type.fitTextToPath` loads it.
+        fit_text::ID => Box::new(fit_text::FitTextTool::default()),
         three_point_arc::ID => Box::new(three_point_arc::ThreePointArcTool::default()),
         other => symbolism::create(other)
             .or_else(|| builder::create(other))
@@ -1044,6 +1055,7 @@ pub(crate) mod testutil {
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
+            fit_bounds: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             new_art_basic: true,

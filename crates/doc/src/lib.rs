@@ -24,12 +24,14 @@ pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
+pub mod contour_corners;
 pub mod corners;
 pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
 pub mod dimension;
+pub mod fitted_text;
 pub mod flare;
 pub mod generated;
 pub mod graph;
@@ -39,6 +41,7 @@ pub mod hit;
 mod id_index;
 pub mod image_quad;
 pub use id_index::{path_copies, path_lookups, tree_walks};
+pub mod ink_names;
 pub mod inks;
 mod inline;
 pub mod intertwine;
@@ -59,7 +62,7 @@ pub use symbol_nine_slice::{
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
-pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, name_template_sources, name_template_sources_in};
+pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, name_template_sources, name_template_sources_in};
 pub mod action_studio;
 pub mod links;
 pub mod live;
@@ -83,6 +86,7 @@ pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALL
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
+pub mod process_setting;
 pub mod profiles;
 mod pucker_bloat;
 pub mod puppet;
@@ -107,10 +111,12 @@ pub mod setup;
 pub mod shaper;
 pub mod slices;
 pub mod source_icc;
+mod stored_brush;
+pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members};
+pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
@@ -129,9 +135,9 @@ pub(crate) mod skip;
 
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
-    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
-    normalize_profile_start, stroke_width_in_range,
+    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, MeshCorner,
+    MeshInks, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
+    normalize_profile_start, stroke_width_in_range, with_mesh_inks,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -186,7 +192,7 @@ pub use text::{
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
 };
-pub use trace::{TRACE_NAME, TraceMade, TraceView};
+pub use trace::{TRACE_NAME, TraceMade, TraceView, is_trace_group};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 
@@ -620,6 +626,10 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     inline_cycles: inline::InlineCycles,
+    /// The sizes that the inline graphics of a copy for output keep
+    /// ([`Document::keep_inline_sizes_of`]), never saved.
+    #[serde(skip)]
+    kept_inline_sizes: inline::KeptInlineSizes,
     /// Art kept elsewhere in the document's data (the art of the stored brushes, which
     /// `vectorcraft-brush` reads from [`Self::unknown`]) while it is set here, each root with the
     /// `owner` the Links panel names for it, so the stored-art lookups ([`StoredRoot::Mounted`])

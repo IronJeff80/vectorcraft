@@ -11,7 +11,7 @@ use super::artboards::names_an_artboard;
 use super::cursor::still_wait;
 use super::fill::{fill_view, polygon_area};
 use super::marks::{HiddenMarks, thread_overlays};
-use super::outline::{ViewHides, node_outline, walk_drawn};
+use super::outline::{ViewHides, node_outline, node_outline_with_baselines, walk_drawn};
 use super::raster::{follow_key, frame_view, pixel_region, placed_changes, placed_key_at, placed_since, poll_worker};
 use super::*;
 use crate::CacheKey;
@@ -474,6 +474,46 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
     let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
+    // With its baselines, the line the letters stand on follows, through the projection too. The type stands at y = 150.
+    let got = outline_points(&node_outline_with_baselines(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let (outline, baseline) = got.split_at(4);
+    assert!(same_points(outline, &drawn), "{outline:?} is not the projected box {drawn:?}");
+    assert_eq!(baseline.len(), 2, "one line: {baseline:?}");
+    for at in baseline.iter().map(|q| h.inverse().unwrap().apply(*q).unwrap()) {
+        assert!((at.y - 150.0).abs() < 0.5 && at.x > b.x0 - 1.0 && at.x < b.x1 + 1.0, "{at:?} is not on the baseline");
+    }
+}
+
+#[test]
+fn baselines_past_the_horizon_or_the_point_limit_are_left_out() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let r = s.execute("text.create", &json!({"x": 100, "y": 150, "text": "Hello", "size": 24, "area": {"width": 100, "height": 60}})).unwrap();
+    let id = vectorcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    let st = s.active().unwrap();
+    let with_baselines = |baselines: Vec<(Point, Point)>| {
+        let mut n = st.doc.node(id).unwrap().clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.cached_baselines = baselines;
+        n
+    };
+    let points = |n: &Node| outline_points(&node_outline_with_baselines(n, &st.doc.symbol_boxes(), ViewHides::default())).len();
+    let frame = points(&with_baselines(vec![]));
+    let line = |length: f64| (Point::ZERO, Point::new(length, 0.0));
+    assert_eq!(points(&with_baselines(vec![line(50.0), line(900.0)])), frame + 4, "both lines");
+    // The horizon is at x = 500: the second line runs past it.
+    let seen_from_the_side = |baselines| {
+        let mut n = with_baselines(baselines);
+        in_perspective(&mut n, craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.002, 0.0, 1.0]]));
+        points(&n)
+    };
+    assert_eq!(seen_from_the_side(vec![line(50.0), line(900.0)]), 4 + 2, "the box and the first line");
+    // A line left out takes no room from the lines after it.
+    let mut baselines = vec![line(50.0); super::outline::OVERLAY_MAX_ANCHORS];
+    baselines[0] = line(900.0);
+    assert_eq!(seen_from_the_side(baselines), super::outline::OVERLAY_MAX_ANCHORS);
+    let long = points(&with_baselines(vec![line(50.0); super::outline::OVERLAY_MAX_ANCHORS]));
+    assert!(long > frame && long <= super::outline::OVERLAY_MAX_ANCHORS, "{long} points");
 }
 
 /// Type turned before it went into perspective is outlined along its own box, turned with it.
@@ -1876,6 +1916,7 @@ fn cached_frames_keep_their_scale() {
                 deferred: false,
                 no_inks: false,
                 contour_fallback: false,
+                contour_reduced: false,
             })
             .unwrap();
         frame(&mut app, size, new_ppp);
@@ -2030,6 +2071,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
     let (meshes, pixels) = frame(&mut app);
@@ -2089,6 +2131,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
@@ -2107,6 +2150,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
     let (meshes, _) = frame(&mut app);
@@ -3821,6 +3865,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3848,6 +3893,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3874,6 +3920,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3900,6 +3947,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3972,6 +4020,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         deferred: false,
         no_inks: false,
         contour_fallback: false,
+        contour_reduced: false,
     }
 }
 
@@ -4077,6 +4126,7 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
                 deferred,
                 no_inks: frame.no_inks,
                 contour_fallback: frame.contour_fallback,
+                contour_reduced: frame.contour_reduced,
             })
             .unwrap();
         }
@@ -4675,6 +4725,147 @@ fn drag_job(doc: &std::sync::Arc<vectorcraft_doc::Document>, key: &CacheKey, rev
     job
 }
 
+/// A frame of a drag that draws a draft of a contour gradient says so, so an edit does not put a part
+/// with finer cells over it. The still frame after it holds no draft.
+#[test]
+fn a_frame_with_a_draft_of_a_contour_gradient_is_not_patched() {
+    use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (_, key) = pan_doc();
+    let mut doc = vectorcraft_doc::Document::new(2000.0, 2000.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 2000.0, 2000.0));
+    doc.insert(Some(layer), 0, Node::path(id, shape, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0))).unwrap();
+    let doc = std::sync::Arc::new(doc);
+    let view_sized = |mut job: crate::render_worker::Job| {
+        (job.w, job.h) = (2000, 2000);
+        render_job(&mut vectorcraft_render::Renderer::new(), &mut None, &job).view_sized
+    };
+    assert!(view_sized(drag_job(&doc, &key, 1, (0.0, 0.0))), "a draft");
+    assert!(!view_sized(pan_job(&doc, &key, (0.0, 0.0))), "the still frame");
+}
+
+/// A frame says that a contour gradient in it is drawn at a lower resolution, also one in a kept
+/// effect raster, and is not kept for a pan to copy from, which could not say so.
+#[test]
+fn a_frame_with_a_reduced_contour_gradient_is_not_copied() {
+    keeping_color_settings(a_frame_with_a_reduced_contour_gradient);
+}
+
+fn a_frame_with_a_reduced_contour_gradient() {
+    use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (_, key) = pan_doc();
+    let mut doc = vectorcraft_doc::Document::new(256.0, 128.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    // The ramp reaches the middle of the shape, so every cell measures its distance.
+    let contour = ContourGradient { distance: 60.0, ..Default::default() };
+    let paint = GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(16.0, 16.0, 176.0, 112.0));
+    let mut node = Node::path(id, shape, vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+    node.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true });
+    doc.insert(Some(layer), 0, node).unwrap();
+    let doc = std::sync::Arc::new(doc);
+    let frames = || {
+        let (mut r, mut kept) = (vectorcraft_render::Renderer::new(), None);
+        [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)].map(|pan| {
+            let frame = render_job(&mut r, &mut kept, &pan_job(&doc, &key, pan));
+            (frame.contour_reduced, frame.reused)
+        })
+    };
+    assert_eq!(vectorcraft_render::with_contour_work_limit(1 << 12, frames), [(true, false); 3], "sampling it takes too much work");
+    let [first, .., last] = frames();
+    assert_eq!((first, last), ((false, false), (false, true)), "the pans copy a gradient at the view's resolution");
+}
+
+/// The frames of a drag that are made from its layers say so too, when art that stays holds a contour
+/// gradient drawn at a lower resolution.
+#[test]
+fn a_drag_over_a_reduced_contour_gradient_says_so() {
+    keeping_fonts_and_color_settings(a_drag_over_a_reduced_contour_gradient);
+}
+
+fn a_drag_over_a_reduced_contour_gradient() {
+    use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (_, key) = pan_doc();
+    let (mut doc, [red, _, green]) = drag_doc();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let contour = ContourGradient { distance: 40.0, ..Default::default() };
+    let paint = GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+    let node = doc.node_mut(red).unwrap();
+    node.appearance = vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
+    node.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true });
+    let drag = || {
+        let (mut r, mut kept) = (vectorcraft_render::Renderer::new(), None);
+        render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.0, 0.0)));
+        [(1, (0.0, 2.0)), (2, (0.0, 4.0))].map(|(step, by)| {
+            let job = drag_job(&moved_in(&doc, &[green], by), &key, key.revision + step, (0.0, 0.0));
+            let frame = render_job(&mut r, &mut kept, &job);
+            (frame.reused, frame.contour_reduced)
+        })
+    };
+    // The still frame before the drag is not kept, so the first frame of the drag has none to find what moved.
+    assert_eq!(vectorcraft_render::with_contour_work_limit(1 << 11, drag), [(false, true), (true, true)], "sampling it takes too much work");
+    assert_eq!(drag(), [(true, false); 2], "a gradient at the view's resolution");
+}
+
+/// The status says once that a contour gradient is drawn at a lower resolution, and `ui.inspect`
+/// says so for as long as the canvas shows it. A drag's frames, with drafts in it, leave that as it is.
+#[test]
+fn the_canvas_reports_a_contour_gradient_drawn_at_a_lower_resolution() {
+    keeping_color_settings(the_canvas_reports_a_reduced_contour_gradient);
+}
+
+fn the_canvas_reports_a_reduced_contour_gradient() {
+    const REDUCED: &str = "A contour gradient is drawn at a lower resolution, and thin parts of it may be missing.";
+    const FALLBACK: &str = "A contour gradient could not be rasterized. The canvas displays its first color stop.";
+    const BOTH: &str = "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
+                        Another is drawn at a lower resolution, and thin parts of it may be missing.";
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true;
+    let (worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+    ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+    let job = jobs.try_recv().expect("the first frame");
+    let done = |interacting: bool, fallback: bool, reduced: bool| {
+        let mut done = finished(&job);
+        done.key.interacting = interacting;
+        (done.contour_fallback, done.contour_reduced) = (fallback, reduced);
+        done
+    };
+    // Whether the frame that shows says something new, and what `ui.inspect` tells after it.
+    let mut shown = |done: crate::render_worker::Done| {
+        app.ui.status.clear();
+        let doc = done.key.doc;
+        super::raster::show_worker_frame(&mut app, &ctx, done, doc);
+        let told = crate::control::inspect(&app, &ctx);
+        (app.ui.status.clone(), told["contourGradientReduced"].as_bool(), told["contourGradientFallback"].as_bool())
+    };
+    let quiet = |reduced: bool| (String::new(), Some(reduced), Some(false));
+    assert_eq!(shown(done(false, false, false)), quiet(false), "a gradient at the view's resolution");
+    assert_eq!(shown(done(false, false, true)), (REDUCED.into(), Some(true), Some(false)), "a reduced one");
+    assert_eq!(shown(done(false, false, true)), quiet(true), "told once");
+    assert_eq!(shown(done(true, false, false)), quiet(true), "a drag's frame");
+    assert_eq!(shown(done(false, false, true)), quiet(true), "the still frame after the drag");
+    assert_eq!(shown(done(false, false, false)), quiet(false), "a still frame without one");
+    assert_eq!(shown(done(true, false, false)), quiet(false), "a drag's frame after it");
+    assert_eq!(shown(done(false, false, true)).0, REDUCED, "told again");
+    assert_eq!(shown(done(false, true, true)), (FALLBACK.into(), Some(true), Some(true)), "only the fallback is new");
+    assert_eq!(shown(done(false, false, false)), quiet(false), "a frame without either");
+    assert_eq!(shown(done(false, true, true)), (BOTH.into(), Some(true), Some(true)), "both are new");
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let told = crate::control::inspect(&app, &ctx);
+    let flags = [told["contourGradientReduced"].as_bool(), told["contourGradientFallback"].as_bool()];
+    assert_eq!(flags, [Some(false), Some(false)], "a document without a frame yet");
+}
+
 /// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a
 /// drag of `ids`, whether the frame counts as copied, and how far its pixels are from a fresh
 /// render of the job, at most: first those the moved objects leave clear or cover with opaque art,
@@ -5218,6 +5409,7 @@ fn a_pan_after_the_settling_frame() {
             deferred: f.deferred,
             no_inks: f.no_inks,
             contour_fallback: f.contour_fallback,
+            contour_reduced: f.contour_reduced,
         };
         done_tx.send(done).unwrap();
     };
@@ -6050,6 +6242,7 @@ fn a_frame_that_left_stacks_renders_again() {
         deferred: f.deferred,
         no_inks: f.no_inks,
         contour_fallback: f.contour_fallback,
+        contour_reduced: f.contour_reduced,
     };
     done_tx.send(done).unwrap();
     frame(&mut app, 1.0);
@@ -6466,4 +6659,90 @@ fn the_worker_discards_a_frame_when_stroke_trimming_changes() {
             assert!(worker.pending.is_none());
         });
     });
+}
+
+/// The worker thread draws on after a render that panics, with a new renderer and no kept frame. It
+/// takes the same frame once more, and not a third time until it has finished another one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_draws_on_after_a_render_that_panics() {
+    let (doc, key) = pan_doc();
+    let (held, holds) = std::sync::mpsc::channel();
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        || 0,
+        move |renderer, kept, job| {
+            held.send(kept.is_some()).unwrap();
+            assert!(job.key.cx != 120.0, "a render that fails");
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+    let (good, bad) = (|| pan_job(&doc, &key, (0.0, 0.0)), || pan_job(&doc, &key, (8.0, 0.0)));
+    assert!(worker.submit(good()));
+    assert!(worker.wait_for_completion().is_some());
+    assert!(!holds.recv().unwrap());
+
+    assert!(worker.submit(bad()));
+    assert!(worker.wait_for_completion().is_none(), "the render failed");
+    assert!(holds.recv().unwrap(), "the frame before was kept");
+    assert!(worker.pending.is_none() && !worker.disconnected());
+    assert!(worker.failed_in(key.doc) && !worker.gave_up(&bad().key) && !worker.take_gave_up(&bad().key), "it is tried again");
+
+    assert!(worker.submit(bad()));
+    assert!(worker.wait_for_completion().is_none(), "the render failed again");
+    assert!(!holds.recv().unwrap(), "what the failed render left is dropped");
+    assert!(worker.gave_up(&bad().key) && !worker.gave_up(&good().key));
+    assert!(!worker.take_gave_up(&good().key), "another frame");
+    assert!(worker.take_gave_up(&bad().key));
+    assert!(!worker.take_gave_up(&bad().key), "told once");
+    assert!(!worker.submit(bad()), "not taken a third time");
+
+    assert!(worker.submit(good()));
+    assert_eq!(worker.wait_for_completion().unwrap().key, good().key);
+    assert!(!worker.gave_up(&bad().key), "another frame was finished since");
+    assert!(worker.failed_in(key.doc) && !worker.failed_in(key.doc + 1), "the document's failure is kept");
+}
+
+/// A frame that leaves stacks for later does not end the count of its view's failed renders: the
+/// render that makes those stacks may fail each time.
+#[test]
+fn a_frame_with_stacks_left_for_later_keeps_the_count_of_failed_renders() {
+    let (doc, key) = pan_doc();
+    let (mut worker, _jobs, done) = crate::render_worker::Worker::test_channel();
+    for deferred in [true, false] {
+        let job = pan_job(&doc, &key, (0.0, 0.0));
+        done.fail(job.key.clone()).unwrap();
+        done.send(crate::render_worker::Done { deferred, ..finished(&job) }).unwrap();
+        done.fail(job.key.clone()).unwrap();
+        assert!(worker.poll().is_some());
+        assert_eq!(worker.gave_up(&job.key), deferred);
+        // Another view finished: the next pass counts from none.
+        done.send(finished(&pan_job(&doc, &key, (8.0, 0.0)))).unwrap();
+        assert!(worker.poll().is_some() && !worker.gave_up(&job.key));
+    }
+}
+
+/// A finished frame shows also when the worker sends a failure after it, before the canvas looks.
+#[test]
+fn a_failed_render_leaves_the_frame_finished_before_it() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    let (first, next) = (|| pan_job(&doc, &key, (0.0, 0.0)), || pan_job(&doc, &key, (8.0, 0.0)));
+    done.send(finished(&first())).unwrap();
+    assert!(worker.submit(next()));
+    done.fail(jobs.try_recv().unwrap().key).unwrap();
+    worker.look();
+    assert!(worker.failed_in(key.doc));
+    assert_eq!(worker.poll().unwrap().key, first().key);
+    assert!(worker.poll().is_none(), "the frame is returned once");
+    assert!(worker.pending.is_none(), "the failed frame can be asked for again");
+
+    assert!(worker.submit(first()));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    assert!(worker.submit(next()));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    assert!(worker.submit(first()));
+    assert_eq!(worker.poll().unwrap().key, next().key);
+    assert!(worker.pending.as_ref() == Some(&first().key), "the first view was queued again");
 }

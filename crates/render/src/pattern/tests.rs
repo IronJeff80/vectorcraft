@@ -1137,15 +1137,27 @@ fn tiles_smooth_their_images_when_the_frame_does() {
         ImageObject { key: "checker".into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
     d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
     let mut r = Renderer::new();
-    let mut greys = |smooth_images: bool| {
-        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, ..Default::default() };
+    let mut greys = |smooth_images: bool, smooth_shrunk_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, smooth_shrunk_images, ..Default::default() };
         let out = r.render(&d, 80, 80, Affine::scale(4.0), &opts);
         // Across the first tile, 80 pixels wide at this zoom.
         (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count()
     };
-    assert_eq!(greys(false), 0, "not smoothed: black, then white");
-    assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
-    assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
+    assert_eq!(greys(false, false), 0, "not smoothed: black, then white");
+    assert!(greys(true, false) >= 4, "smoothed: a ramp from black to white");
+    assert_eq!(greys(false, true), 0, "not smoothed when enlarged: the smoothed tile is not shown");
+}
+
+/// Art without images in a turned pattern is drawn on screen as it is with image smoothing on.
+#[test]
+fn a_turned_pattern_without_images_is_smooth_with_smooth_shrunk_images() {
+    let d = doc_with_pattern(TileType::Grid);
+    let draw = |smooth_images: bool, smooth_shrunk_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, smooth_shrunk_images, ..Default::default() };
+        Renderer::new().render(&d, 80, 80, Affine::rotate(0.3) * Affine::scale(1.3), &opts).pixels
+    };
+    assert!(draw(false, true) == draw(true, false));
+    assert!(draw(false, false) != draw(true, false), "hard tile pixels differ in this view");
 }
 
 /// The template layers and guides in a pattern's tile, and in the tile of a pattern that fills its
@@ -1986,4 +1998,27 @@ fn pattern_tiles_replay_contour_fallbacks_when_cached() {
         assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
         assert!(first.pixels == second.pixels);
     }
+}
+
+/// Each draw of a kept tile counts the contour gradient that was drawn in it at a lower resolution.
+#[test]
+fn pattern_tiles_replay_reduced_contours_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut doc = doc_with_pattern(TileType::Grid);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let square = shapes::rectangle(Rect::new(1.0, 1.0, 19.0, 19.0));
+    doc.patterns[0].art = vec![Arc::new(Node::path(NodeId(901), square, Appearance::basic(paint, Paint::None, 0.0)))];
+    let mut renderer = Renderer::new();
+    // The tile is 200 pixels a side.
+    let mut draw = || {
+        renderer.render(&doc, 400, 400, Affine::scale(10.0), &Default::default());
+        assert_eq!(renderer.stats.contour_fallbacks, 0, "the gradient is drawn");
+        (renderer.stats.contour_reduced, DRAWN.with(std::cell::Cell::get))
+    };
+    let before = DRAWN.with(std::cell::Cell::get);
+    let (first, drawn) = crate::contour::with_contour_work_limit(1 << 13, &mut draw);
+    assert!(first > 0 && drawn > before, "the tile is rasterized, and its gradient takes too much work");
+    assert_eq!(draw(), (first, drawn), "the kept tile counts its gradient again");
 }

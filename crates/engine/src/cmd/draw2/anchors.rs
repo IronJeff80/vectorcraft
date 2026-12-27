@@ -1,3 +1,4 @@
+use super::super::path::SegmentBend;
 use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, with_anchor_path, within_input_bound};
 use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
@@ -24,8 +25,10 @@ pub(super) fn curvature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sp = vectorcraft_tools::draw2::curvature_spline(&pts, closed);
         holding(s, on_canvas.then_some(id), |s| {
+            let fit = s.swatch_fit(id);
             s.edit("Curvature", |d, sel| {
                 *path_mut(d, id)? = PathData::single(sp);
+                fit.refit(d);
                 sel.set([id]);
                 Ok(())
             })
@@ -80,6 +83,8 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(C, format!("unknown op {o:?}"))),
         None => return Err(bad(C, "missing op")),
     };
+    // The path is still being drawn.
+    let fit = matches!(op, CurvatureOp::Extend(_) | CurvatureOp::Close).then(|| s.swatch_fit(id));
     let anchor = s.edit("Curvature", |d, sel| {
         let live_shape = d.node(id).is_some_and(|node| matches!(&node.kind, NodeKind::Path { live: Some(_), .. }));
         let path = path_mut(d, id)?;
@@ -111,6 +116,9 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 if start { sp.anchors.len() - 1 } else { 0 }
             }
         };
+        if let Some(fit) = &fit {
+            fit.refit(d);
+        }
         sel.set([id]);
         sel.anchors.insert(id, [(si, ai)].into());
         Ok(ai)
@@ -454,8 +462,7 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     if !(dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < MAX_INPUT) {
         return Err(bad(C, "invalid delta"));
     }
-    let perpendicular = switch_or(p, "perpendicular", false, C)?;
-    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
+    let bend = SegmentBend::from_params(s, p, C)?;
     let mut listed = BTreeSet::from([(id, si, seg)]);
     // Each segment once, with where on it the point that moves is and the move as its path is stored.
     let mut bends = vec![(id, si, seg, t, dv)];
@@ -479,14 +486,7 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
             for &(id, si, seg, t, dv) in &bends {
                 with_anchor_path(d, id, |path| {
                     let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-                    let bent = if perpendicular {
-                        sp.bend_segment_perpendicular(seg, t, dv)
-                    } else if keep_angles {
-                        sp.bend_segment_keeping_angles(seg, t, dv)
-                    } else {
-                        sp.bend_segment(seg, t, dv)
-                    };
-                    if !bent {
+                    if !bend.apply(sp, seg, t, dv) {
                         return Err(EngineError::Other("no such segment".into()));
                     }
                     Ok(())
