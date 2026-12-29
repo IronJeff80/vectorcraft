@@ -667,6 +667,7 @@ fn export_held_inner(
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
         _ => writer::ExpandedType::new(),
     };
+    let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
     if let Some(b) = &baked {
         let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
         unstyled_warps |= copied;
@@ -689,6 +690,13 @@ fn export_held_inner(
         symbol_styled.retain(|name, _| !left_out.contains(name));
         unbaked_type.retain(|name, _| !left_out.contains(name));
         unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));
+    }
+    // A definition's guides are told by the box of the art it holds, and an instance is placed, and
+    // measured, by the box that the canvas cuts: that of the art before baking.
+    let outlined = |n: &Node| writer::outlined_stroke(n, o.version);
+    let symbol_grids = crate::symbol_guides::grids(baked.as_ref().unwrap_or(doc), &symbol_cuts, &outlined);
+    if let Some(baked) = &mut baked {
+        baked.keep_slice_boxes_of(doc);
     }
     let links = writer::style_links(&unbaked);
     // The meshes the document holds, before baking copies them.
@@ -769,7 +777,7 @@ fn export_held_inner(
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.live = live;
-    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
+    w.symbol_grids = symbol_grids;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
@@ -779,6 +787,9 @@ fn export_held_inner(
     w.image_effects = image_effects;
     w.images_crowded = crowded;
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
+    if type_outlined {
+        w.warn(writer::TYPE);
+    }
     w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
@@ -1322,12 +1333,29 @@ fn without_kept(n: &Arc<Node>, kept: &HashSet<NodeId>) -> Option<Arc<Node>> {
     Some(Arc::new(new))
 }
 
+/// `n`, a hidden member of a layer that baked to a group (Vector Halftone makes one of its dots), with
+/// each layer in it as a group, also those in groups, as Crop Marks put them. Template layers stay
+/// layers: a group would print, and [`Templates`] finds the emptied ones by their setting to put their
+/// art back.
+fn hidden_sublayer_as_group(mut n: Arc<Node>) -> Arc<Node> {
+    if n.is_template() || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+        return n;
+    }
+    let node = Arc::make_mut(&mut n);
+    if let NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } = &mut node.kind {
+        let children = std::mem::take(children).into_iter().map(hidden_sublayer_as_group).collect();
+        node.kind = NodeKind::Group { children, clip: *clip };
+    }
+    n
+}
+
 /// `n`, as baking left it, with the hidden members of the containers in `held` ([`hidden_members`])
 /// from `lost` in them again: beside the art of the operation, below it or above it as they were
 /// about the first shown member, all of them above a clipping path, and below a layer's ruler guides.
 /// With Crop Marks, they go in the object beside its marks. Members that baking kept (the
-/// container's art was past the operation's budget) are not added again, nor is a layer to a group.
-/// `None` when nothing in `n` changes.
+/// container's art was past the operation's budget) are not added again. The sublayers added to a
+/// layer that baked to a group become groups ([`hidden_sublayer_as_group`]). `None` when nothing in
+/// `n` changes.
 fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost: &[Arc<Node>]) -> Option<Arc<Node>> {
     if held.is_empty() {
         return None;
@@ -1348,8 +1376,12 @@ fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost
             kept.insert(c.id);
         });
         let from = |r: std::ops::Range<usize>| -> Vec<Arc<Node>> {
-            let lost = lost.get(r).unwrap_or_default().iter().filter(|c| n.is_layer() || !c.is_layer());
-            lost.filter_map(|c| without_kept(c, &kept)).collect()
+            lost.get(r)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|c| without_kept(c, &kept))
+                .map(|c| if n.is_layer() { c } else { hidden_sublayer_as_group(c) })
+                .collect()
         };
         let end = Node::guide_run_start(children);
         let at = if n.clips() { end } else { 0 };

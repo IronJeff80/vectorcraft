@@ -2,7 +2,8 @@
 //! brushes it uses (also through symbol, pattern and brush art and through tint swatches) and the
 //! graph designs its graphs name, with what their art uses, join the document. A name the document
 //! already uses for something different gets a free variant (`Star 2`, `pdf-image-1 2`…) and the
-//! art's references follow; a colour linked to a swatch the document defines differently keeps its
+//! art's references follow, as does a design whose name a graph of the document gives for a design
+//! that the document lacks; a colour linked to a swatch the document defines differently keeps its
 //! colour, unlinked, and a graph lets go of a design that its file lacks and the document has. Text
 //! styles are left as they are: the art carries its own formatting.
 
@@ -103,7 +104,8 @@ fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut
     }
 }
 
-/// The brushes of the strokes of `appearance`, and the symbols and material textures of its effects.
+/// The brushes of the strokes of `appearance`, an object's own or its type path's, and the symbols
+/// and material textures of its effects. [`refs`] visits its paints.
 fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
     appearance_graphic_refs(appearance, f);
     appearance.map_material_texture_keys(|key| f(Ref::Image(key, false)));
@@ -1503,6 +1505,16 @@ pub(super) fn placed_documents(d: &Document, nodes: &[Node]) -> Vec<PlacedDocume
     placed.into_values().collect()
 }
 
+/// Add `w`, a copy of the swatch `name` of `src`, to `dst` with the RGB color that its tints are mixed
+/// from ([`Document::own_ink`]).
+fn add_swatch(dst: &mut Document, src: &Document, name: &str, w: Swatch) {
+    let new = w.name.clone();
+    dst.swatches.push(w);
+    if let Some(rgb) = src.ink_color(name).and_then(|ink| ink.tints) {
+        dst.set_tint_source(&new, rgb);
+    }
+}
+
 /// Copy the resources that `n` uses and `dst` lacks from `src`, a copy of `dst` that resources were
 /// added to, under the names they have there.
 pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
@@ -1546,7 +1558,7 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
         if dst.swatch(name).is_none()
             && let Some(swatch) = src.swatch(name)
         {
-            dst.swatches.push(swatch.clone());
+            add_swatch(dst, src, name, swatch.clone());
         }
     }
     let held = vectorcraft_brush::library(dst);
@@ -1803,7 +1815,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
         if let Some(mut w) = src.swatch(old).cloned() {
             w.name = new.to_string();
             paint_refs(&mut w.paint, &mut rename);
-            dst.swatches.push(w);
+            add_swatch(dst, src, old, w);
         }
     }
     leave_planes(nodes);
@@ -2112,6 +2124,24 @@ mod linked_swatch_tests {
     /// A file with a tint and a gradient linked to its red `Ink`, and a gradient linked to the tint.
     fn file() -> Document {
         holding(&[("Ink", Paint::solid(RED)), ("Tint", linked("Ink")), ("Fade", gradient("Fade", "Ink")), ("Blend", gradient("Blend", "Tint"))])
+    }
+
+    /// A spot ink whose tints are mixed from an RGB color comes in with that color, placed or copied
+    /// from an expanded copy of the document.
+    #[test]
+    fn an_ink_comes_in_with_the_rgb_color_of_its_tints() {
+        let (ink, rgb) = (Color::cmyk(0.85, 0.55, 0.0, 0.0), Color::rgb(0.08, 0.43, 0.82));
+        let blank = || Document::new_with_mode(10.0, 10.0, vectorcraft_doc::ColorMode::Cmyk);
+        let mut file = blank();
+        file.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+        assert!(file.set_tint_source("Ink", rgb));
+        let art = filled(1, file.tint_paint("Ink", 1.0).unwrap());
+        let (mut placed, mut copied) = (blank(), blank());
+        adopt(&mut placed, &file, &mut [art.clone()], "file.place").unwrap();
+        copy_added(&mut copied, &file, &mut art.clone());
+        for (d, what) in [(placed, "placed"), (copied, "copied")] {
+            assert_eq!(d.tint_paint("Ink", 0.5).and_then(|p| p.color()), Some(rgb.tinted(0.5)), "{what}");
+        }
     }
 
     /// A pattern and a brush whose art links to a swatch that the document defines differently, or

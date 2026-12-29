@@ -375,7 +375,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
   `tl!` and `tl_later!` literals and literals given to `tr`, plural forms given to `trn`, undo step names, menu labels,
   render-site labels, status and error messages, font messages, PostScript error meanings, default swatch names,
-  run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
+  the PDF page box names, which need rows with the context `page-box`, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).
@@ -599,8 +599,8 @@ The rule does not report a run that the test expects to be refused, a run whose 
 
 The lint also fails on a hit of these three rules:
 
-- `timed-gate`: a fake, in a method of an `impl Trait for Fake`, holds a thread until the test lets it go on, and fails when a time limit runs out: `gate.recv_timeout(WAIT).expect("the test goes on")`. The limit runs while the test works on its own thread, so a busy runner fails the test. Wait with `gate.recv()`. It also ends when the test fails, because the test then drops the sender. It does not end when the test's own thread waits for the held one: the run then goes on until the job's time limit, and nextest's log names the test as `SLOW`. When the test is about code that must not wait, let the fake go on after a limit, `let _ = gate.recv_timeout(WAIT);`, and assert what the test saw. The rule does not report that form, a wait of the test itself (`started.recv_timeout(WAIT)`), which needs its limit, a value that the fake uses, or a `Drop`.
-- `unbounded-wait`: a `while` or `loop` in test code calls `yield_now`, `sleep` or `spin_loop` until another thread has done something, with no time limit. When that never happens, the test hangs until the job's time limit and the log does not name it. Use `vectorcraft_testkit::wait_until("the export to be written", || written(&file).len() == 2)`, which panics with its text after two minutes. In a crate that does not have the testkit, panic in the loop once a deadline has passed. A loop that compares the time with a limit, or that adds a number to a count in each pass and compares the count, is not reported. Neither is a loop on a thread that the test starts with `spawn(|| …)`, or a helper or a fake that holds a thread until the test sets a flag (`while !go.load(…)`), unless the test calls that helper itself.
+- `timed-gate`: a fake, in a method of an `impl Trait for Fake`, holds a thread until the test lets it go on, and fails when a time limit runs out: `gate.recv_timeout(WAIT).expect("the test goes on")`. The limit runs while the test works on its own thread, so a busy runner fails the test. Wait with `gate.recv()`. It also ends when the test fails, because the test then drops the sender. It does not end when the test's own thread waits for the held one: nextest then names the test as `SLOW` and ends it as failed after 30 minutes, and `cargo test` does not end it. When the test is about code that must not wait, let the fake go on after a limit, `let _ = gate.recv_timeout(WAIT);`, and assert what the test saw. The rule does not report that form, a wait of the test itself (`started.recv_timeout(WAIT)`), which needs its limit, a value that the fake uses, or a `Drop`.
+- `unbounded-wait`: a `while` or `loop` in test code calls `yield_now`, `sleep` or `spin_loop` until another thread has done something, with no time limit. When that never happens, the test hangs until nextest ends it after 30 minutes (`cargo test` does not end it), and the log does not say what it waited for. Use `vectorcraft_testkit::wait_until("the export to be written", || written(&file).len() == 2)`, which panics with its text after two minutes. In a crate that does not have the testkit, panic in the loop once a deadline has passed. A loop that compares the time with a limit, or that adds a number to a count in each pass and compares the count, is not reported. Neither is a loop on a thread that the test starts with `spawn(|| …)`, or a helper or a fake that holds a thread until the test sets a flag (`while !go.load(…)`), unless the test calls that helper itself.
 - `fixed-bytes`: a test asserts that `Document::retained_bytes`, `retained_bytes_each` or the `bytes` of an undo step is below a number written in digits, as in `kept < 4096`. The count holds the size of `Document` and `Node`, so a new field of one of them breaks the test. Compute the bound from `size_of::<Node>()`, or compare with `d.retained_bytes(&d.clone())`, which is what an unchanged copy keeps. A lower bound and a difference of two counts are not reported.
 
 ### Waits for work that the test holds
@@ -633,11 +633,12 @@ egui keeps the nodes of an accessibility tree in a hash map and lists them in th
 
 ### Values, messages and frames a test loses
 
-The lint also fails on a hit of these three rules:
+The lint also fails on a hit of these four rules:
 
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
 - `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+- `idle-frame`: a test draws the app with `tick` or `app_frame` and expects a `repaint_delay` of `Duration::MAX`, so no more frames. The app scans the system's fonts in the background and asks for a frame when the scan ends, so the test fails when that happens during the frame. Call `vectorcraft_text::FontDb::global().wait_for_installed()` before the first frame. The rule follows the functions of the same file. A wait inside an `if` still counts. It does not report a comparison that ends a loop, or a test that calls a function of another file with `settle` or `steady` in its name.
 
 ### Two borrows of one cell
 
@@ -740,12 +741,19 @@ The rule looks for a manifest with `"kind": "tool"`, for `vc_event` in a string,
 
 ### Searches repeated in a loop
 
-Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
+Three rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names, objects or characters takes four times as long.
 
-- `name-scan-in-loop` reports a loop that searches a list by `name`, `key` or `family` and adds to the same list, such as `if !sheet.rows.iter().any(|r| r.name == name) { sheet.rows.push(…) }`. Keep the names in a `HashSet`, or their places in a `HashMap`, and fill it before the loop. The rule does not report a list whose length the loop compares with a constant (`kept.len() >= SavedView::MAX`), a loop over an array or a constant, or a loop that ends when it has added an entry.
+- `name-scan-in-loop` reports a loop that searches a list by `name`, `key` or `family` and adds to the same list, such as `if !sheet.rows.iter().any(|r| r.name == name) { sheet.rows.push(…) }`. Keep the names in a `HashSet`, or their places in a `HashMap`, and fill it before the loop. The rule does not report a list whose length the loop compares with a constant (`kept.len() >= SavedView::MAX`), a search of a fixed number of entries (`rows.iter().take(8)`), a loop over an array or a constant, or a loop that ends when it has added an entry.
+- `repeat-scan-in-loop` reports a loop that searches the list it builds to leave out repeats, such as `if !ids.contains(&id) { ids.push(id); }`, `if !rows.iter().any(|r| r.id == id) { rows.push(…) }` or `if ids.contains(&id) { continue; }`. Keep a `HashSet` next to the list and add an entry when `seen.insert(id)` is true. The rule reads `contains` for a list that grows with `push` or `push_back`, and `any` and `all` also for one that grows with `insert` or `extend`. It does not find a search with `find` or `position`. The rule makes the same exceptions as `name-scan-in-loop`. It also does not report a list whose name ends in `warnings` or `notes`, or a test that compares with `<` or `>`.
 - `paired-search` reports a loop that cuts a text from its start and searches the rest of it twice on each pass, with `find`, `position` or `split_once`, when it compares the two results. In a text with many `;` and a `{` only at its end, `s.find('{')` reads the whole rest for each `;`. Search once for whichever comes first (`s.find(['{', ';'])`, or `find_any` in `crates/svg/src/import/scan.rs`). A second search that goes only up to the first result (`s[..open].find(';')`) is not reported, but it does not help such a text: `s.find('{')` still reads the whole rest on each pass. The rule does not report a text that each pass gets anew, such as a line of `text.lines()`.
 
-Neither rule reads code that only test builds have, and neither follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
+None of these rules reads code that only test builds have, and none follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
+
+### Outlines that a clipping mask cuts
+
+`node_outline` in `crates/tools/src/builder` gives the whole outline of a path, also where a clip group hides it. A tool that finds a click with it takes art that the user cannot see.
+
+- `uncut-outline` reports `node_outline` in the code of `crates/tools/src` and `crates/engine/src/cmd` that ships, unless the function also uses `shape_builder_shapes`, `shown_paths`, `clip_area` or `is_masked`. `shape_builder_shapes` cuts a path to every mask around it. `shown_paths` cuts the paths inside the object it gets to the masks inside that object. Give it the outermost clip group to include all the masks. `clip_area` gives the outline that one clip group clips to. It leaves the group's members uncut. The rule does not follow an import under another name or check which object a helper gets. It does not find a function that reads the path of an object without `node_outline`, and it does not read `builder/clipped.rs`, which holds the helpers. When no mask can be around the path, or the tool changes hidden parts on purpose, write `// test-lint: allow uncut-outline <reason>` on the line above.
 
 ### Shapes a boolean operation refuses
 
@@ -789,6 +797,19 @@ The rule follows the locals of one function, also into the text of `format!("{no
 
 `shared-method` below reports `RandomState::new()` and `RandomState::default()`.
 
+### Paths written with `/`
+
+`path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.
+
+### Settings of a file that cannot be used
+
+A document opens without a value that this version cannot read, and a warning says what is missing. `vectorcraft_doc::lost` counts such values, and `vectorcraft_format::load_file` gives the warnings in `depth_notes`.
+
+- `lost-setting` reports a `.ok()` in a function of `crates/doc` whose parameters name a `Deserializer`, unless the function calls `lost::count`. Add a field to `Lost` for a new kind of value.
+- `dropped-notes` reports `vectorcraft_format::load(…)` in the commands of `crates/engine`, which gives the document without the notes. Use `load_file` and give its `depth_notes` on. The rule does not check what becomes of the notes.
+
+When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:
@@ -799,7 +820,7 @@ The rule follows the locals of one function, also into the text of `format!("{no
 | `d.layers = …` in the engine's code for files and the clipboard | `cut_to_layers(doc, layers)`, which copies a document with other layers and leaves out the resources and records that the objects on them do not use. A file of one artboard keeps the resources of the whole document, so `keep_art_on` is in `keeps` |
 | `alone(doc, ids)` and `all_crops(doc, ids)` of `fileio/export.rs`, which make copies for measuring | `cut_out(doc, ids, bounds, name)`, which makes the document of a file with some of the objects |
 | `craft_doc::pcraft_layer_rgba`, `craft_doc::pcraft_layer_rgba_with_cancel` | `craft_doc::PcraftLayers`, which opens the file once for all its layers |
-| `Text::new(caption).show(ui)` right before the control with the same caption | `Field::new(caption)` around the control, in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side |
+| `Text::new(caption).show(ui)` right before the control with the same caption, also one that a function makes (`whole_number(caption, …).show(ui)`) | `Field::new(caption)` around the control, in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side |
 | `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
 | The host services `reveal`, `open_file`, `open_file_url`, `open_in_photocraft` and `open_in_application`, the open and reveal functions of `craft::platform::open`, and `std::process::Command::new` in the interface | `io::reveal_path`, `io::open_in_app` or `io::open_original`, which refuse a control request |
 | `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
@@ -813,7 +834,7 @@ The rule scans the whole repository and the normal run fails on every hit, inclu
 
 `older` of the row lists the places that were there before the row and still have to change, with their number in each function. Do not add to it. When a change removes such a place, lower the number, or remove the entry when no place is left; the rule reports a number that is too high.
 
-A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
+A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. It also counts when a function without a `ui` gets the caption and `.show(ui)` or `ui.add(…)` shows its result, directly or through a local. A string or `tl!` argument before the caption keeps such a call from being reported, but a title in a local does not. List a function that has to keep such a call in `keeps`. The control can also be in a local that this statement shows, as in `let field = TextField::new(caption, …); field.show(ui);`, or in a local that is made from it, as in `let field = field.enabled(on);`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name. When a statement gives a local another value and shows it, the rule uses the value from before the statement.
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
@@ -825,6 +846,26 @@ A method row matches the name on every type, and so does a field assignment row:
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
+### Menu choices that stay in English
+
+The `label()` of a type outside the interface, such as `Dither::label`, gives an English text. Translate it where a menu or a radio row shows it: `Entry::new(dither, tl!(dither.label()))`.
+
+`english-label` reads the code of the interface crates (`crates/ui-*`) that ships. It reports a `label()` without `tl!` in the choices of `ParamKind::choice`, `ParamKind::radio` and `ParamKind::radio_with_details`, and in the label of `Entry::new`, also through a local that is the whole argument. It does not report a label that another function gets, or a file whose own `label` function translates with `tl!`. It does not find a label from a table of names, such as `TILES.iter().map(|(id, name)| Entry::new(*id, *name))`, so translate those with `tl!(*name)` as well. When the names are the same in every language, write `// test-lint: allow english-label <reason>` on the line above.
+
+### Command params of the wrong type
+
+`str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type.
+
+- `ignored-type` reads the code of the commands that ships (`crates/engine/src/cmd` and `crates/ui-egui/src/menus`), in the lines a change has. It reports a `str_param` with a literal key, and `p.get("key").and_then(Value::as_…)`, when the result goes to a fallback such as `unwrap_or`, `map_or`, `is_some` or `== Some(…)`, or to a `match` that accepts `None` without an error. It reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an alternative. It goes on to the next arms when that arm has a guard and returns an error, or when its guard holds only for a param that was left out. It skips an `if` that tests `is_none()` and directly returns an error. It does not report a key that the same function also gives to another call with the params, such as `check_numbers(p, &["size"], C)`, a result that an `ok_or_else` or an `if let` takes, or a key that is not a literal. These do not count as such a call: a `p.get("size").is_some()`, a call in a function declared inside that function, and another `str_param` or `and_then(Value::as_…)` read that does not lead to an error. When another function checked the value, write `// test-lint: allow ignored-type <reason>` on the line above.
+
+### Params read inside an edit
+
+`Session::edit` ends typing in progress before it runs its closure. When `number_or(p, "rows", 1.0, C)?` inside the closure refuses the command, the typing has already become an undo step of its own. Read and check the params before the edit, and use the values inside it.
+
+`param-in-edit` reads the code of `crates/engine` that ships. It reports calls and method chains that use the JSON params when their errors leave the edit closure through a `?`, a `return` or the end of the closure. A chain such as `p.get("rows").map(parse_rows).transpose()?` can pass on a parser error. The rule follows a local that borrows or clones the JSON, and a local called `params` or like the parameter that a function makes from it. The local can be inside the closure or before the edit. It takes the result of a function whose name ends in `_param` or `_or`, or starts with `parse` or `checked`, as a checked value.
+
+The rule checks methods named `edit` or `edit_…` except those in `NO_EDIT` in `xtask/src/test_lint/param_in_edit.rs`. Add functions that run their closure after ending typing to `EDITS` in that file. `edit_counted`, `gradient::edit_characters` and their callers, including the freeform commands, can check the closure before ending typing. When an edit needs the JSON params inside its closure, write `// test-lint: allow param-in-edit <reason>` on the line above.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
@@ -832,7 +873,9 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
 - `cargo xtask test` runs the workspace's unit and integration tests with
   [cargo-nextest](https://nexte.st) when it is installed (`cargo install cargo-nextest --locked`),
   otherwise with `cargo test`, and then the doctests (`cargo test --workspace --doc`), which nextest
-  doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps.
+  doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
+  test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
+  no such limit.
 - On a pull request and on main, CI builds the tests in one job for each group of crates in
   `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui` and `-tests`), `engine`
   (`vectorcraft-engine` and its test crates) and `rest`, which has every crate that no other group
@@ -1045,8 +1088,9 @@ long lists, many small records, one long value, nested groups, long names, one s
   as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
   every week.
 
-For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures and fonts are
-in `pictures.rs`) and a row to `cases.rs`, and run the command with the case's name. A document keeps
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures, fonts and
+materials are in `pictures.rs`, `.doc` files in `word.rs`, preset files in `presets.rs`) and a row to
+`cases.rs`, and run the command with the case's name. A document keeps
 PNG, JPEG, GIF and WebP pictures as their files have them, so the cases named "rows" of these formats
 also decode the pixels.
 
