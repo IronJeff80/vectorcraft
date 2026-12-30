@@ -103,6 +103,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses, and shows selected anchor point, closed path, and open path counts on hover.",
     ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
+    ("rotatedViewCrossGuide", "While you drag with the Rotate View tool, shows a red cross guide centered on the canvas."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
@@ -521,7 +522,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "addToolSubmenus",
         "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
     ),
-    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current."),
     (
         "toolIconSize",
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
