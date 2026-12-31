@@ -12347,7 +12347,9 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` or
   `ui.action.record` made for it, or the action `ui.action.record` named, at the place it named, and returns
   `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop or a step's dialog, whose
-  message box or dialog closes: the steps already played stay, and the rest do not play. With nothing
+  message box or dialog closes: the steps already played stay, and the rest do not play. While a file is read in
+  the background for a command of the recording, such as Update Link or a click of the place cursor, it is an error and
+  the recording goes on, so the action gets that step. With nothing
   recording or playing it changes nothing. The panel's Stop Playing/Recording button runs this.
 - Action sets: `ui.actionSet.delete {sets?: [index], ids?: [id]}` deletes the Actions panel's sets at these indexes
   (0 is the top set) with their actions, by default the current set, and returns `{deleted}`. An index past the last
@@ -19903,7 +19905,8 @@ Edit › Keyboard Shortcuts › Preferences has a row for each on/off preference
 current platform, grouped by its page and section in Preferences. The row's id is
 `ui.preferences.toggle {"key":"usePreciseCursors"}`, and its key turns the preference on or off for good, as
 `ui.preferences.toggle {key}` does; the command returns whether the preference is on, and rejects a key that has no
-row on the tab.
+row on the tab. On Linux and the BSDs, `systemTitleBar` and `appTitleBar` select the System or VectorCraft choice of
+Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.
 
 Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: Smart Guides,
 Snap to Grid, Point, Pixel and Glyph, Outline, Pixel Preview, Trim View, Guides, Grid, Rulers, Edges, Artboards,
@@ -20037,7 +20040,10 @@ or an export to a `path` can write artboard files, images or an image map beside
 folder there, counts when it has any extension of an export format (`.jpeg` as well as `.jpg`), `.vctemplate`, `.html` or
 `.map`. So does a file beside it with the same extension, whatever that is, and the name in the `path` with `-` or `_`
 and more after it, as an artboard file has. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
+as the `path` with an extension added, since a path without one gets it as the step runs. A `document.save` step without a
+`path`, and Save and Close, save a document over its own file, so a file beside a source file or an open document's file
+that is named as one of its artboard files counts too. In a data set batch, Save and Close does not count when
+`destinationFolder` and Override Save make an earlier save give each data set its own file, which it then saves. For a `file.package` step with a
 `folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
 one any folder whose name ends in ` Folder`. Without a `name`, every existing file counts when automation may not read the
 step's `folder`, or the folder is there and the system cannot list it. For
@@ -32175,8 +32181,11 @@ Type and symbol instances in perspective are drawn on their plane first, and the
 a 3D effect of their own are not: the envelope distorts the solid of their flat art. A group with a 3D effect builds the
 solids of the type and symbol instances in it from their art on their plane, unless they have a 3D effect of their own,
 and the envelope distorts those solids. A symbol instance with a 3D effect that is directly, or in groups, in the symbol
-of an instance in perspective builds its solid from its art on the plane of the outer instance. This is VectorCraft's own
-rule.
+of an instance in perspective builds its solid from its art on the plane of the outer instance. The blends, repeats,
+envelopes, Intertwine groups and placed documents in the symbol of an instance in perspective are drawn on its plane as
+well. Those without a 3D effect run their own geometry effects first. One with a 3D effect keeps all of its effects and
+builds its solid from its art on the plane, and its Pathfinder effects combine the faces of that solid. A symbol instance
+with a 3D effect there keeps its effects except for Pathfinder effects. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of
@@ -33166,7 +33175,8 @@ object. The mesh points keep their own colors and opacity. When a gradient mesh 
 targets, the journal and a recorded action keep that list, so playing the step changes the same points whatever is
 picked. A played step leaves out the listed objects that are not gradient meshes among its targets or lack a listed
 point, and uses the picked points when that leaves none. Outside a played step, both are errors, as is a list with
-points for selected characters, a type path or an object in a symbol instance. These are VectorCraft's own rules. When the first selected object is a
+points for selected characters, a type path or an object in a symbol instance, or with a `stop` of `paint.sampleColor`.
+These are VectorCraft's own rules. When the first selected object is a
 gradient mesh with points picked, the Fill proxy, the Color panel, the Color Wheel and `paint.proxies` show its first
 picked point's color, and `fillMixed` compares the picked points' colors with each other and with the fills of the other
 selected objects. The Transparency panel shows the picked points' opacity (blank when it differs), and the Control
